@@ -1,6 +1,6 @@
 # Edge Case & Correctness Matrix
 
-Financial matching engines are zero-tolerance systems regarding mathematical correctness and memory safety. The engine is safeguarded by **112 Google Test cases** (87 in Release, where the debug-only cases compile out) split into the following domains.
+Financial matching engines are zero-tolerance systems regarding mathematical correctness and memory safety. The engine is safeguarded by **138 Google Test cases** (106 in Release, where the debug-only cases compile out) split into the following domains.
 
 ## 1. Priority & Market Integrity Logic
 
@@ -63,5 +63,43 @@ inside the LLVM libc++ layer), not in the engine.
   the audit trail. The implementation snapshots the side before the slot is freed;
   this test replays cancel traffic and asserts every journal record carries
   the order's true side.
+- **`StdReference.CancelIdBoundsMirrorEngine` +
+  `StdReference.EngineOracleCancelBoundsAgree`** (`tests/test_std_reference.cpp`):
+  the `StdOrderBook` differential oracle used to answer `CancelFailed` for
+  `cancel_order(0)` / ids above `max_order_id`, where the engine (and the
+  documented API) answer `OutOfBoundsOrderId`. The fuzzer never generated
+  out-of-range ids, so the divergence was invisible. The oracle now runs the
+  id bounds check first (mirroring `cancel_order_impl`), the two parity tests
+  pin both implementations side by side, and the differential fuzzer feeds
+  out-of-range ids (~6% of ops) on every entry path so this class can never
+  silently regress.
+- **`StdOrderBook` `filled_out` on `PoolExhausted`**: the oracle left the
+  out-parameter at 0 when a resting remainder hit an exhausted pool, where
+  the engine reports the partially filled quantity. The oracle now surfaces
+  the fill before returning `PoolExhausted` (engine parity).
 
-**Conclusion (scoped per build flavor):** Debug and Audit builds guarantee double-free and wild-free detection via slot state stamps (`MemoryPool` faults), bounds-check all physical inputs, and verify internal consistency via `validate_book()`. Pure Release builds trust caller invariants by design (zero-overhead contract) — run the Audit flavor in CI before shipping a Release binary. AddressSanitizer/LeakSanitizer runs over the full 112-test suite report zero leaks and zero memory errors; `scripts/run_all.sh` writes the per-phase evidence (including the sanitizer legs) to `verify-results/<UTC-timestamp>/`, with a `summary.txt` roll-up.
+### API-edge coverage (previously untested contracts)
+
+- **Empty-book sentinels** (`test_api_edges.cpp`): `best_bid()==0` and
+  `best_ask()==max_price()+1` on a fresh book; `order_exists(0)` and
+  `order_exists(max+1)` short-circuit without touching the map; level
+  getters return 0 for out-of-range prices.
+- **`filled_out` zeroed on every rejection path** (InvalidQuantity,
+  OutOfBoundsOrderId, DuplicateOrderId, OutOfBoundsPrice,
+  MarketOnEmptyBook, the Cancel entry and non-crossing rests).
+- **Documented "ignored" arguments**: Market orders ignore a garbage price
+  argument; the Cancel entry ignores price/quantity/side.
+- **Level totals above the uint32 taker space**: two 3e9-quantity makers
+  force the documented slow path (the `"taker >= total"` fast path can
+  never fire), exercising the uint64 accumulator invariant.
+- **Construction-time fatal validations** (death tests): the four abort
+  paths (min>max, saturating max_price, id-space cap, price-range sanity
+  cap) each die with their distinct diagnostic — in every build flavor.
+- **Journal unit tests** (`test_journal.cpp`, Debug/Audit): capacity
+  rounding to a power of two, field round-trip, ring wrap/retained-window
+  arithmetic, `clear()`, `dump()` rendering and the event-name fallback.
+- **Opt-in pool leak report** (`test_memory_pool.cpp`, POSIX legs):
+  `set_pool_leak_report(true)` makes ~MemoryPool report live slots, and the
+  default stays silent.
+
+**Conclusion (scoped per build flavor):** Debug and Audit builds guarantee double-free and wild-free detection via slot state stamps (`MemoryPool` faults), bounds-check all physical inputs, and verify internal consistency via `validate_book()`. Pure Release builds trust caller invariants by design (zero-overhead contract) — run the Audit flavor in CI before shipping a Release binary. AddressSanitizer/LeakSanitizer runs over the full 138-test suite report zero leaks and zero memory errors; `scripts/run_all.sh` writes the per-phase evidence (including the sanitizer legs) to `verify-results/<UTC-timestamp>/`, with a `summary.txt` roll-up.

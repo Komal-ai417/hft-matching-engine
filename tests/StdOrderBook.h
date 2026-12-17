@@ -118,7 +118,13 @@ class StdOrderBook {
                 }
             }
             if (order.quantity > 0 && type == OrderType::Limit) {
-                if (live_count_ + 1 > max_active_orders_) return RejectReason::PoolExhausted;
+                if (live_count_ + 1 > max_active_orders_) {
+                    // Engine parity: the engine surfaces *filled_out BEFORE
+                    // the PoolExhausted return, so a taker that matched
+                    // before the pool filled still reports its partial fill.
+                    if (filled_out) *filled_out = quantity - order.quantity;
+                    return RejectReason::PoolExhausted;
+                }
                 // Heap allocation: std::list node + tree node insertion
                 bids_[order.price].push_back(order);
                 order_map_[id] = std::prev(bids_[order.price].end());
@@ -156,7 +162,12 @@ class StdOrderBook {
                 }
             }
             if (order.quantity > 0 && type == OrderType::Limit) {
-                if (live_count_ + 1 > max_active_orders_) return RejectReason::PoolExhausted;
+                if (live_count_ + 1 > max_active_orders_) {
+                    // Engine parity: surface the partial fill before the
+                    // PoolExhausted return (see the buy leg above).
+                    if (filled_out) *filled_out = quantity - order.quantity;
+                    return RejectReason::PoolExhausted;
+                }
                 asks_[order.price].push_back(order);
                 order_map_[id] = std::prev(asks_[order.price].end());
                 side_map_[id] = Side::Sell;
@@ -169,6 +180,13 @@ class StdOrderBook {
     }
 
     [[nodiscard]] RejectReason cancel_order(OrderId id) {
+        // Engine parity: the id bounds check fires FIRST (before any map
+        // lookup), so id 0 / id > max_order_id bounces as
+        // OutOfBoundsOrderId — exactly like OrderBook::cancel_order_impl.
+        // (The differential fuzzer now feeds out-of-range cancel ids, so this
+        // mirror must hold or parity breaks.)
+        if (id == 0 || id > max_order_id_) return RejectReason::OutOfBoundsOrderId;
+
         auto it = order_map_.find(id);  // Hash lookup
         if (it == order_map_.end()) return RejectReason::CancelFailed;
 

@@ -55,15 +55,17 @@ which is why CI runs the Audit flavor before any Release artifact ships.
 | File | Suites | What it covers |
 | :--- | :--- | :--- |
 | `tests/test_ob.cpp` | 33 | Matching, markets, cancels, validation, pool boundaries — assertions restored, 1M-cycle stress, repeated ID reuse |
-| `tests/test_memory_pool.cpp` | 22 | Allocation order, exhaustion, LIFO, double-free/out-of-range/chain faults (incl. the out-of-range-tail reproducer), canaries, generations, stats, 10k-op shadow-model property test |
+| `tests/test_memory_pool.cpp` | 24 | Allocation order, exhaustion, LIFO, double-free/out-of-range/chain faults (incl. the out-of-range-tail reproducer), canaries, generations, stats, 10k-op shadow-model property test, opt-in destruction-time leak report |
 | `tests/test_price_level.cpp` | 11 | Direct coverage: append/remove semantics, links both directions, canary, 2k-op shadow-model property test |
 | `tests/test_orderbook_correctness.cpp` | 24 | Nonzero `min_price`, cancel-best across gaps (both sides), queue-position cancels, multi-maker partial fills, wide-range summary scans (>4096 ticks), word-boundary straddles, pool-exhaustion invariants, market `filled_out` semantics, 5k-op reconciliation |
-| `tests/test_differential_fuzz.cpp` | 7 configs | Engine vs `StdOrderBook` parity: reject codes, filled qty, full trade streams, resting counts, final-liquidity drains — with `validate_book()` every 128 ops |
+| `tests/test_differential_fuzz.cpp` | 7 configs | Engine vs `StdOrderBook` parity: reject codes, filled qty, full trade streams, resting counts, final-liquidity drains — with `validate_book()` every 128 ops; ~6% of ops feed adversarial out-of-range ids through every entry path |
 | `tests/test_debug_aids.cpp` | 9 | Journal sequence fidelity (incl. the `JournalCancelEntriesRecordTrueSide` post-deallocation regression), both latches, fault-handler plumbing, validate_book across a 2k-op scenario matrix |
-| `tests/test_std_reference.cpp` | 5 | The reference oracle itself: the `side_map_` leak sentinel, validation parity, market remainder, exhaustion |
+| `tests/test_std_reference.cpp` | 8 | The reference oracle itself: the `side_map_` leak sentinel, validation parity, market remainder, exhaustion, and the cancel-id-bounds parity regressions (oracle vs engine, both entry paths) |
+| `tests/test_api_edges.cpp` | 15 | API-edge contracts: empty-book sentinels, `order_exists` bounds, out-of-range level getters, `filled_out` zeroed on every rejection path, ignored-argument contracts (Market price / Cancel price+qty+side), uint64-level-total slow path, sell-side taker remainder, move-assign, Order record init, and the four construction-time death tests |
+| `tests/test_journal.cpp` | 7 (1 in Release) | Journal unit tests: capacity rounding, field round-trip, ring wrap window, `clear()`, `dump()` rendering, event-name fallback |
 | `tests/readme_example.cpp` | 1 | A compile-guard for the README API example: the same calls against the enforced noexcept-callback contract |
 
-Counts: **112 tests in Debug/Audit**, **87 in Release** (debug-only cases
+Counts: **138 tests in Debug/Audit**, **106 in Release** (debug-only cases
 compile out via `#if HFT_DEBUG_TOOLS`).
 
 ## 3. Benchmarks

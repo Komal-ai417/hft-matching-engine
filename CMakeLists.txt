@@ -187,8 +187,9 @@ endif()
 add_executable(hft_engine src/main.cpp src/OrderBook.cpp)
 
 # Complete test suite: core cases (test_ob.cpp) + the memory-pool, price-level,
-# correctness, differential-fuzz, debug-aids and reference suites + the
-# README compile-guard.
+# correctness, differential-fuzz, debug-aids, journal and reference suites +
+# the API-edge contracts (sentinels, filled_out matrix, argument-ignore
+# contracts, ctor death tests) and the README compile-guard.
 enable_testing()
 add_executable(hft_tests
     tests/test_ob.cpp
@@ -198,6 +199,8 @@ add_executable(hft_tests
     tests/test_differential_fuzz.cpp
     tests/test_debug_aids.cpp
     tests/test_std_reference.cpp
+    tests/test_api_edges.cpp
+    tests/test_journal.cpp
     tests/readme_example.cpp
     src/OrderBook.cpp
 )

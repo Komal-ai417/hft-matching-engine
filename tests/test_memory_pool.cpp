@@ -407,3 +407,76 @@ TEST(MemoryPoolPropertyTest, RandomAllocFreeMatchesShadowModel) {
     EXPECT_EQ(pool.stats().free_list_depth, CAP);
 }
 #endif
+
+// ── Opt-in destruction-time leak report (set_pool_leak_report) ──────────
+// Captures stderr while a pool with live slots destructs. POSIX-only
+// (dup/dup2); the MSVC CI legs compile these out.
+#if HFT_DEBUG_TOOLS && (defined(__unix__) || defined(__APPLE__))
+#include <unistd.h>
+
+namespace {
+struct StderrRedirect {
+    int saved_fd;
+    StderrRedirect() : saved_fd(dup(STDERR_FILENO)) {}
+    ~StderrRedirect() {
+        std::fflush(stderr);
+        if (saved_fd >= 0) {
+            dup2(saved_fd, STDERR_FILENO);
+            close(saved_fd);
+        }
+    }
+};
+
+struct LeakFlagGuard {
+    LeakFlagGuard() { set_pool_leak_report(true); }
+    ~LeakFlagGuard() { set_pool_leak_report(false); }
+};
+
+std::string drain_sink_to_string(std::FILE* sink) {
+    std::rewind(sink);
+    std::string text;
+    char buf[512];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), sink)) > 0) text.append(buf, n);
+    std::fclose(sink);
+    return text;
+}
+}  // namespace
+
+TEST(MemoryPoolLeakReport, OptInReportsLiveSlotsAtDestruction) {
+    StderrRedirect redirect;
+    ASSERT_GE(redirect.saved_fd, 0);
+    std::FILE* sink = std::tmpfile();
+    ASSERT_NE(sink, nullptr);
+    std::fflush(stderr);
+    dup2(fileno(sink), STDERR_FILENO);
+    {
+        LeakFlagGuard flag;  // opt-in, auto-restored
+        MemoryPool<Order> pool(4);
+        (void)pool.allocate();
+        (void)pool.allocate();
+        // Destructor fires here with 2 slots still live -> the report line.
+    }
+    const std::string text = drain_sink_to_string(sink);
+    EXPECT_NE(text.find("HFT_POOL_LEAK"), std::string::npos);
+    EXPECT_NE(text.find("2 slot(s) still live"), std::string::npos)
+        << "actual output: " << text;
+}
+
+TEST(MemoryPoolLeakReport, DefaultIsSilentForLiveSlots) {
+    StderrRedirect redirect;
+    ASSERT_GE(redirect.saved_fd, 0);
+    std::FILE* sink = std::tmpfile();
+    ASSERT_NE(sink, nullptr);
+    std::fflush(stderr);
+    dup2(fileno(sink), STDERR_FILENO);
+    {
+        // No LeakFlagGuard: reporting is OFF by default.
+        MemoryPool<Order> pool(4);
+        (void)pool.allocate();
+    }
+    const std::string text = drain_sink_to_string(sink);
+    EXPECT_EQ(text.find("HFT_POOL_LEAK"), std::string::npos)
+        << "leak report fired although the opt-in flag was unset";
+}
+#endif  // HFT_DEBUG_TOOLS && POSIX

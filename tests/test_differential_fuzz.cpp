@@ -62,10 +62,18 @@ struct TradeLog {
 };
 
 /// Runs one random op against both books and returns both results.
+/// ~6% of ops use an adversarial out-of-range id (0 or max_order_id + 1):
+/// both books must bounce them identically on every entry path. This
+/// guards the cancel-id bounds divergence class (the oracle once answered
+/// CancelFailed where the engine answers OutOfBoundsOrderId — invisible
+/// to the fuzzer until ids actually left the valid range).
 OpResult run_op(OrderBook& engine, StdOrderBook& ref, FuzzRng& rng, Price min_p, Price max_p, uint32_t id_span,
                 TradeLog& et, TradeLog& rt) {
     const uint32_t roll = rng.next(100);
     OrderId id = 1 + rng.next(id_span);
+    if (rng.next(100) < 6) {
+        id = (rng.next(2) == 0) ? 0 : id_span + 9;  // zero / max_order_id + 1
+    }
 
     if (roll < 10) {
         // Cancel via the direct API.

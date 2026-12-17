@@ -230,7 +230,7 @@ of bug can never ship green again.
 ./build/hft_engine
 
 # Full Google Test suite via ctest:
-#   Debug/Audit builds: 112 tests | Release: 87 (debug-only cases compile out)
+#   Debug/Audit builds: 138 tests | Release: 106 (debug-only cases compile out)
 ctest --test-dir build --output-on-failure
 
 # Real-world simulation (5M events by default; pass a count to smoke-run)
