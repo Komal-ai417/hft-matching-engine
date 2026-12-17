@@ -60,7 +60,7 @@ TEST(OrderBookApiEdges, OrderExistsBoundsShortCircuits) {
     OrderBook ob(100, 100, 0, 1000);
     Trades got;
     (void)ob.add_order(1, OrderType::Limit, 100, 10, Side::Sell, got.cb());
-    EXPECT_FALSE(ob.order_exists(0));     // zero is never a valid id
+    EXPECT_FALSE(ob.order_exists(0));    // zero is never a valid id
     EXPECT_FALSE(ob.order_exists(101));  // max_order_id + 1
     EXPECT_TRUE(ob.order_exists(1));
     (void)ob.add_order(1, OrderType::Cancel, 0, 0, Side::Buy, got.cb());
@@ -88,8 +88,7 @@ TEST(OrderBookApiEdges, FilledOutZeroedOnEveryRejectionPath) {
     (void)ob.add_order(1, OrderType::Limit, 100, 10, Side::Sell, got.cb());  // resting maker
 
     Quantity filled = 999;
-    EXPECT_EQ(ob.add_order(2, OrderType::Limit, 100, 0, Side::Sell, got.cb(), &filled),
-              RejectReason::InvalidQuantity);
+    EXPECT_EQ(ob.add_order(2, OrderType::Limit, 100, 0, Side::Sell, got.cb(), &filled), RejectReason::InvalidQuantity);
     EXPECT_EQ(filled, 0u);
 
     filled = 999;
@@ -103,8 +102,7 @@ TEST(OrderBookApiEdges, FilledOutZeroedOnEveryRejectionPath) {
     EXPECT_EQ(filled, 0u);
 
     filled = 999;
-    EXPECT_EQ(ob.add_order(1, OrderType::Limit, 200, 5, Side::Sell, got.cb(), &filled),
-              RejectReason::DuplicateOrderId);
+    EXPECT_EQ(ob.add_order(1, OrderType::Limit, 200, 5, Side::Sell, got.cb(), &filled), RejectReason::DuplicateOrderId);
     EXPECT_EQ(filled, 0u);
 
     filled = 999;
@@ -114,8 +112,7 @@ TEST(OrderBookApiEdges, FilledOutZeroedOnEveryRejectionPath) {
 
     filled = 999;
     // Market SELL: the opposite (bid) side is empty -> MarketOnEmptyBook.
-    EXPECT_EQ(ob.add_order(2, OrderType::Market, 0, 5, Side::Sell, got.cb(), &filled),
-              RejectReason::MarketOnEmptyBook);
+    EXPECT_EQ(ob.add_order(2, OrderType::Market, 0, 5, Side::Sell, got.cb(), &filled), RejectReason::MarketOnEmptyBook);
     EXPECT_EQ(filled, 0u);
 }
 
@@ -126,15 +123,13 @@ TEST(OrderBookApiEdges, FilledOutZeroOnCancelEntryAndOnRest) {
 
     // The Cancel entry path always reports zero filled.
     Quantity filled = 999;
-    EXPECT_EQ(ob.add_order(1, OrderType::Cancel, 0, 0, Side::Buy, got.cb(), &filled),
-              RejectReason::Accepted);
+    EXPECT_EQ(ob.add_order(1, OrderType::Cancel, 0, 0, Side::Buy, got.cb(), &filled), RejectReason::Accepted);
     EXPECT_EQ(filled, 0u);
     EXPECT_FALSE(ob.order_exists(1));
 
     // A resting (non-crossing) limit order also reports zero filled.
     filled = 999;
-    EXPECT_EQ(ob.add_order(2, OrderType::Limit, 1500, 5, Side::Buy, got.cb(), &filled),
-              RejectReason::Accepted);
+    EXPECT_EQ(ob.add_order(2, OrderType::Limit, 1500, 5, Side::Buy, got.cb(), &filled), RejectReason::Accepted);
     EXPECT_EQ(filled, 0u);
     EXPECT_TRUE(ob.order_exists(2));
 }
@@ -148,8 +143,7 @@ TEST(OrderBookApiEdges, MarketOrderIgnoresPriceArgument) {
     Quantity filled = 0;
     // A garbage, out-of-range price argument must NOT reject a Market order
     // ("price is ignored for Market" per the API docs).
-    EXPECT_EQ(ob.add_order(2, OrderType::Market, 999'999, 10, Side::Buy, got.cb(), &filled),
-              RejectReason::Accepted);
+    EXPECT_EQ(ob.add_order(2, OrderType::Market, 999'999, 10, Side::Buy, got.cb(), &filled), RejectReason::Accepted);
     ASSERT_EQ(got.size(), 1);
     EXPECT_EQ(filled, 10u);
     EXPECT_EQ(ob.active_order_count(), 0u);  // market remainder never rests
@@ -160,8 +154,7 @@ TEST(OrderBookApiEdges, CancelEntryIgnoresPriceQuantitySideArguments) {
     Trades got;
     (void)ob.add_order(1, OrderType::Limit, 100, 10, Side::Sell, got.cb());
     // Garbage price/quantity/side must not affect the cancel outcome.
-    EXPECT_EQ(ob.add_order(1, OrderType::Cancel, 999'999, 55, Side::Sell, got.cb()),
-              RejectReason::Accepted);
+    EXPECT_EQ(ob.add_order(1, OrderType::Cancel, 999'999, 55, Side::Sell, got.cb()), RejectReason::Accepted);
     EXPECT_FALSE(ob.order_exists(1));
     EXPECT_EQ(ob.active_order_count(), 0u);
 }
@@ -220,8 +213,7 @@ TEST(OrderBookApiEdges, SellTakerRemainderRestsAtOwnPrice) {
 // ── Move semantics ─────────────────────────────────────────────────────
 
 TEST(OrderBookApiEdges, MoveAssignTransfersState) {
-    static_assert(std::is_nothrow_move_assignable_v<OrderBook>,
-                  "OrderBook move-assign must stay noexcept");
+    static_assert(std::is_nothrow_move_assignable_v<OrderBook>, "OrderBook move-assign must stay noexcept");
     OrderBook a(100, 100, 0, 1000);
     Trades got;
     (void)a.add_order(1, OrderType::Limit, 100, 10, Side::Sell, got.cb());

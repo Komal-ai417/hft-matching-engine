@@ -108,10 +108,8 @@ TEST(StdReference, CancelIdBoundsMirrorEngine) {
     EXPECT_EQ(sb.cancel_order(0), RejectReason::OutOfBoundsOrderId);
     EXPECT_EQ(sb.cancel_order(101), RejectReason::OutOfBoundsOrderId);
     // add_order Cancel path must match the engine's redirect:
-    EXPECT_EQ(sb.add_order(0, OrderType::Cancel, 0, 0, Side::Buy, t.cb()),
-              RejectReason::OutOfBoundsOrderId);
-    EXPECT_EQ(sb.add_order(150, OrderType::Cancel, 0, 0, Side::Buy, t.cb()),
-              RejectReason::OutOfBoundsOrderId);
+    EXPECT_EQ(sb.add_order(0, OrderType::Cancel, 0, 0, Side::Buy, t.cb()), RejectReason::OutOfBoundsOrderId);
+    EXPECT_EQ(sb.add_order(150, OrderType::Cancel, 0, 0, Side::Buy, t.cb()), RejectReason::OutOfBoundsOrderId);
     // In-range unknown id still bounces as CancelFailed:
     EXPECT_EQ(sb.cancel_order(42), RejectReason::CancelFailed);
 }
@@ -123,10 +121,8 @@ TEST(StdReference, EngineOracleCancelBoundsAgree) {
     OrderBook ob(100, 100, 0, 1000);
     EXPECT_EQ(ob.cancel_order(0), RejectReason::OutOfBoundsOrderId);
     EXPECT_EQ(ob.cancel_order(101), RejectReason::OutOfBoundsOrderId);
-    EXPECT_EQ(ob.add_order(0, OrderType::Cancel, 0, 0, Side::Buy, t.cb()),
-              RejectReason::OutOfBoundsOrderId);
-    EXPECT_EQ(ob.add_order(150, OrderType::Cancel, 0, 0, Side::Buy, t.cb()),
-              RejectReason::OutOfBoundsOrderId);
+    EXPECT_EQ(ob.add_order(0, OrderType::Cancel, 0, 0, Side::Buy, t.cb()), RejectReason::OutOfBoundsOrderId);
+    EXPECT_EQ(ob.add_order(150, OrderType::Cancel, 0, 0, Side::Buy, t.cb()), RejectReason::OutOfBoundsOrderId);
     EXPECT_EQ(ob.cancel_order(42), RejectReason::CancelFailed);
 }
 
@@ -136,14 +132,12 @@ TEST(StdReference, MarketOrderIgnoresPriceArgumentLikeEngine) {
     StdOrderBook sb(100, 100, 0, 1000);
     (void)sb.add_order(1, OrderType::Limit, 100, 10, Side::Sell, t.cb());
     Quantity filled = 0;
-    EXPECT_EQ(sb.add_order(2, OrderType::Market, 999'999, 10, Side::Buy, t.cb(), &filled),
-              RejectReason::Accepted);
+    EXPECT_EQ(sb.add_order(2, OrderType::Market, 999'999, 10, Side::Buy, t.cb(), &filled), RejectReason::Accepted);
     EXPECT_EQ(filled, 10u);
 
     OrderBook ob(100, 100, 0, 1000);
     (void)ob.add_order(1, OrderType::Limit, 100, 10, Side::Sell, t.cb());
     filled = 0;
-    EXPECT_EQ(ob.add_order(2, OrderType::Market, 999'999, 10, Side::Buy, t.cb(), &filled),
-              RejectReason::Accepted);
+    EXPECT_EQ(ob.add_order(2, OrderType::Market, 999'999, 10, Side::Buy, t.cb(), &filled), RejectReason::Accepted);
     EXPECT_EQ(filled, 10u);
 }

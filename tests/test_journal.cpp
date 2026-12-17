@@ -47,7 +47,7 @@ TEST(JournalRecord, FieldsRoundTrip) {
     EXPECT_EQ(a.event, static_cast<uint8_t>(JournalEvent::OrderRejected));
     EXPECT_EQ(a.reason, 3u);
     EXPECT_EQ(a.side, 1u);
-    EXPECT_EQ(a.pad_, 0u);  // padding is explicitly zeroed
+    EXPECT_EQ(a.pad_, 0u);       // padding is explicitly zeroed
     EXPECT_GT(a.timestamp, 0u);  // debug_timestamp() is populated
 
     const JournalEntry& b = j.at(1);
@@ -111,7 +111,7 @@ TEST(JournalDump, MaxLinesKeepsNewestOnly) {
     Journal j(8);
     j.record(JournalEvent::OrderSubmitted, 1, 0, 0, 0);
     j.record(JournalEvent::OrderRested, 2, 0, 0, 0);
-    const std::string text = dump_to_string(j, 1);  // last line only
+    const std::string text = dump_to_string(j, 1);      // last line only
     EXPECT_EQ(text.find("SUBMIT"), std::string::npos);  // oldest dropped
     EXPECT_NE(text.find("REST"), std::string::npos);    // newest retained
     EXPECT_NE(text.find("id=2"), std::string::npos);

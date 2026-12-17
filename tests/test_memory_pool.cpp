@@ -459,8 +459,7 @@ TEST(MemoryPoolLeakReport, OptInReportsLiveSlotsAtDestruction) {
     }
     const std::string text = drain_sink_to_string(sink);
     EXPECT_NE(text.find("HFT_POOL_LEAK"), std::string::npos);
-    EXPECT_NE(text.find("2 slot(s) still live"), std::string::npos)
-        << "actual output: " << text;
+    EXPECT_NE(text.find("2 slot(s) still live"), std::string::npos) << "actual output: " << text;
 }
 
 TEST(MemoryPoolLeakReport, DefaultIsSilentForLiveSlots) {
@@ -476,7 +475,6 @@ TEST(MemoryPoolLeakReport, DefaultIsSilentForLiveSlots) {
         (void)pool.allocate();
     }
     const std::string text = drain_sink_to_string(sink);
-    EXPECT_EQ(text.find("HFT_POOL_LEAK"), std::string::npos)
-        << "leak report fired although the opt-in flag was unset";
+    EXPECT_EQ(text.find("HFT_POOL_LEAK"), std::string::npos) << "leak report fired although the opt-in flag was unset";
 }
 #endif  // HFT_DEBUG_TOOLS && POSIX
