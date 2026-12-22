@@ -193,9 +193,6 @@ TEST(ZeroAllocation, PositiveControlDetectsHotPathAllocation) {
             // unreserved vector push_back path:
             unreserved.push_back(Trade{1, 2, 3, 4});
             unreserved.clear();  // capacity stays — clear() keeps capacity
-            if (unreserved.capacity() > 0 && i == 0) {
-                // first push_back already allocated: counter must see it.
-            }
         }
         EXPECT_GT(counter.count(), 0u) << "positive control failed to observe allocations";
     }
@@ -204,7 +201,7 @@ TEST(ZeroAllocation, PositiveControlDetectsHotPathAllocation) {
         ScopedAllocCounter counter;
         int x = 0;
         for (int i = 0; i < 200; ++i) x += i;
-        (void)x;
+        EXPECT_EQ(x, 19900);  // consume x: no unused-variable, and the loop is real
         EXPECT_EQ(counter.count(), 0u) << "pure arithmetic loop was counted as allocating";
     }
 }

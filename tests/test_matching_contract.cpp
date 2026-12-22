@@ -669,7 +669,7 @@ TEST(Enumeration, ShortSequencesOverTinyBooks) {
         {Cmd::Market, 4, 0, 7, Side::Buy},       {Cmd::Market, 4, 0, 3, Side::Sell},
         {Cmd::CancelDirect, 1, 0, 0, Side::Buy}, {Cmd::CancelEntry, 2, 0, 0, Side::Sell},
     };
-    size_t sequences = 0, ops_checked = 0;
+    size_t sequences = 0;
     const size_t A = alphabet.size();
     for (size_t a = 0; a < A && std::chrono::steady_clock::now() < deadline; ++a) {
         for (size_t b = 0; b < A && std::chrono::steady_clock::now() < deadline; ++b) {
@@ -684,12 +684,10 @@ TEST(Enumeration, ShortSequencesOverTinyBooks) {
                 ++sequences;
                 std::string bad = replay(e, r, cmds);
                 ASSERT_TRUE(bad.empty()) << "sequence (" << a << "," << b << "," << c << "): " << bad;
-                ops_checked += 3;
             }
         }
     }
     EXPECT_GT(sequences, 500u) << "enumeration starved (time budget too small?)";
-    (void)ops_checked;
 }
 
 // ── Invariances (§4) ─────────────────────────────────────────────────────

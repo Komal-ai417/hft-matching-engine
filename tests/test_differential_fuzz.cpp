@@ -28,8 +28,8 @@
 // zero state is unreachable). FuzzRng therefore seeds with the value AS
 // GIVEN — the old constructor's `seed | 1` silently aliased every even seed
 // to its successor, halving the effective seed space and making "seed 4"
-// and "seed 5" produce identical streams. Odd seeds are still required from
-// callers (documented per test), and seeding with 0 aborts as a harness bug.
+// and "seed 5" produce identical streams. Seeding with 0 aborts as a
+// harness bug (xorshift64* would emit a constant stream).
 //
 // Overridable via -DHFT_FUZZ_SEED_BASE=<n> and -DHFT_FUZZ_SEED_COUNT=<n>:
 // the default sweep covers [base, base+count) in whole-range steps; the
@@ -65,11 +65,12 @@ namespace {
 // ── The op mix for one round ──────────────────────────────────────────
 // The roll table is derived from cancel_weight_pct so the parameter is
 // effective: [0, w/2) = cancel via the DIRECT entry, [w/2, w) = cancel via
-// the add_order(Cancel) entry, [w, w+55) = limit, [w+55, w+65) = market,
-// [w+65, 100) = adversarial id feeds (out-of-range ids on every entry path).
-constexpr int K_LIMIT_PCT = 55;        // of the non-cancel remainder
-constexpr int K_MARKET_PCT = 10;       // of the non-cancel remainder
-constexpr int K_ADVERSARIAL_PCT = 35;  // out-of-range-id ops feed
+// the add_order(Cancel) entry. Of the remainder, K_LIMIT_PCT (55%) draws
+// limit orders; the other 45% draw market orders. Independently of the
+// roll, ~6% of ALL ops corrupt the id to an out-of-range value (0 or
+// max_order_id + 1) inside run_op — the adversarial-id feed that must
+// bounce identically on every entry path.
+constexpr int K_LIMIT_PCT = 55;  // of the non-cancel remainder: limit share
 // cancel_weight_pct comes from the caller; 15 by default.
 
 struct FuzzRng {
@@ -148,7 +149,6 @@ OpResult run_op(OrderBook& engine, StdOrderBook& ref, FuzzRng& rng, Price min_p,
     Price price = min_p + rng.next(max_p - min_p + 1);
     const int rest = 100 - cancel_weight_pct;
     const int limit_cut = cancel_weight_pct + rest * K_LIMIT_PCT / 100;
-    const int market_cut = limit_cut + rest * K_MARKET_PCT / 100;
     OrderType type = (static_cast<int>(roll) < limit_cut) ? OrderType::Limit : OrderType::Market;
 
     et.v.clear();
@@ -162,7 +162,6 @@ OpResult run_op(OrderBook& engine, StdOrderBook& ref, FuzzRng& rng, Price min_p,
         e = engine.add_order(id, OrderType::Limit, price, qty, side, et.cb(), &ef);
         r = ref.add_order(id, OrderType::Limit, price, qty, side, rt.cb(), &rf);
     }
-    (void)market_cut;
     return {e, r, ef, rf};
 }
 
@@ -320,9 +319,6 @@ TEST(DifferentialFuzz, CancelHeavyTraffic) {
 // DISTINCT streams across seeds (the property `seed | 1` used to destroy
 // for adjacent even/odd pairs).
 TEST(FuzzSeeding, SameSeedReproducesStream) {
-    struct CountingBook {  // shadow stream: record the command shape per op
-        std::vector<uint32_t> ops;
-    };
     auto make_stream = [](uint64_t seed) {
         FuzzRng rng(seed);
         std::vector<uint32_t> stream;

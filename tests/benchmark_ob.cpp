@@ -658,14 +658,12 @@ void verify_bench_scenarios() {
             hft::OrderId sell_id = 10'001 + (m % 100'000) * 2;
             (void)ob.add_order(sell_id, hft::OrderType::Limit, 5'000 + static_cast<hft::Price>(m % 10'000), 10,
                                hft::Side::Sell, [](const hft::Trade&) noexcept {});
-            uint64_t before = 0;
             hft::Quantity filled = 0xDEAD;
             BVERIFY(ob.add_order(
                         sell_id + 1, hft::OrderType::Limit, 15'000, 10, hft::Side::Buy,
-                        [&](const hft::Trade&) noexcept { ++before; }, &filled) == hft::RejectReason::Accepted,
+                        [](const hft::Trade&) noexcept {}, &filled) == hft::RejectReason::Accepted,
                     "wide-spread taker not accepted");
             BVERIFY(filled == 10, "wide-spread taker not fully filled");
-            (void)before;
         }
     }
 
