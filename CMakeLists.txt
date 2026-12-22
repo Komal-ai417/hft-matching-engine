@@ -189,7 +189,10 @@ add_executable(hft_engine src/main.cpp src/OrderBook.cpp)
 # Complete test suite: core cases (test_ob.cpp) + the memory-pool, price-level,
 # correctness, differential-fuzz, debug-aids, journal and reference suites +
 # the API-edge contracts (sentinels, filled_out matrix, argument-ignore
-# contracts, ctor death tests) and the README compile-guard.
+# contracts, ctor death tests), the edge-case suite (single-tick book,
+# zero-capacity pool, filled_out-on-PoolExhausted, FIFO across partial fills,
+# best-price stability, validation precedence, latch mirrors) and the README
+# compile-guard.
 enable_testing()
 add_executable(hft_tests
     tests/test_ob.cpp
@@ -201,6 +204,7 @@ add_executable(hft_tests
     tests/test_std_reference.cpp
     tests/test_api_edges.cpp
     tests/test_journal.cpp
+    tests/test_edge_cases.cpp
     tests/readme_example.cpp
     src/OrderBook.cpp
 )

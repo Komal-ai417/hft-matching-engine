@@ -1,6 +1,6 @@
 # Edge Case & Correctness Matrix
 
-Financial matching engines are zero-tolerance systems regarding mathematical correctness and memory safety. The engine is safeguarded by **138 Google Test cases** (106 in Release, where the debug-only cases compile out) split into the following domains.
+Financial matching engines are zero-tolerance systems regarding mathematical correctness and memory safety. The engine is safeguarded by **150 Google Test cases** (116 in Release, where the debug-only cases compile out) split into the following domains.
 
 ## 1. Priority & Market Integrity Logic
 
@@ -101,5 +101,18 @@ inside the LLVM libc++ layer), not in the engine.
 - **Opt-in pool leak report** (`test_memory_pool.cpp`, POSIX legs):
   `set_pool_leak_report(true)` makes ~MemoryPool report live slots, and the
   default stays silent.
+- **Edge-case suite** (`test_edge_cases.cpp`, 12 tests): the single-tick
+  book geometry (`min_price == max_price`), the zero-capacity pool
+  (`max_active_orders == 0`), `filled_out` on the PoolExhausted path (a
+  crossing taker frees maker slots before its own rest allocation, so
+  only a NON-crossing taker can exhaust the pool), queue order across a
+  partial fill (partially filled maker keeps head; later arrivals queue
+  behind survivors; the full sweep fills in FIFO order), successive
+  partial fills seeing the reduced maker quantity, best-price stability
+  under non-best-level cancels and best-level partial fills, the
+  validation precedence order (qty -> id -> duplicate -> price ->
+  market-on-empty), the oracle's `side_map_` bookkeeping on sell-taker
+  fills, the foreign-thread `cancel_order` latch (direct entry), and
+  re-entrancy via the `add_order(Cancel)` entry from inside a callback.
 
-**Conclusion (scoped per build flavor):** Debug and Audit builds guarantee double-free and wild-free detection via slot state stamps (`MemoryPool` faults), bounds-check all physical inputs, and verify internal consistency via `validate_book()`. Pure Release builds trust caller invariants by design (zero-overhead contract) — run the Audit flavor in CI before shipping a Release binary. AddressSanitizer/LeakSanitizer runs over the full 138-test suite report zero leaks and zero memory errors; `scripts/run_all.sh` writes the per-phase evidence (including the sanitizer legs) to `verify-results/<UTC-timestamp>/`, with a `summary.txt` roll-up.
+**Conclusion (scoped per build flavor):** Debug and Audit builds guarantee double-free and wild-free detection via slot state stamps (`MemoryPool` faults), bounds-check all physical inputs, and verify internal consistency via `validate_book()`. Pure Release builds trust caller invariants by design (zero-overhead contract) — run the Audit flavor in CI before shipping a Release binary. AddressSanitizer/LeakSanitizer runs over the full 150-test suite report zero leaks and zero memory errors; `scripts/run_all.sh` writes the per-phase evidence (including the sanitizer legs) to `verify-results/<UTC-timestamp>/`, with a `summary.txt` roll-up.

@@ -64,8 +64,9 @@ which is why CI runs the Audit flavor before any Release artifact ships.
 | `tests/test_api_edges.cpp` | 15 | API-edge contracts: empty-book sentinels, `order_exists` bounds, out-of-range level getters, `filled_out` zeroed on every rejection path, ignored-argument contracts (Market price / Cancel price+qty+side), uint64-level-total slow path, sell-side taker remainder, move-assign, Order record init, and the four construction-time death tests |
 | `tests/test_journal.cpp` | 7 (1 in Release) | Journal unit tests: capacity rounding, field round-trip, ring wrap window, `clear()`, `dump()` rendering, event-name fallback |
 | `tests/readme_example.cpp` | 1 | A compile-guard for the README API example: the same calls against the enforced noexcept-callback contract |
+| `tests/test_edge_cases.cpp` | 12 | Geometry and API boundaries: single-tick book, zero-capacity pool, `filled_out` on PoolExhausted (crossing-taker reachability), FIFO across partial fills, successive partial fills, best-price stability, validation precedence, oracle sell-side `side_map_` bookkeeping, foreign-thread `cancel_order`, re-entrancy via `add_order(Cancel)` |
 
-Counts: **138 tests in Debug/Audit**, **106 in Release** (debug-only cases
+Counts: **150 tests in Debug/Audit**, **116 in Release** (debug-only cases
 compile out via `#if HFT_DEBUG_TOOLS`).
 
 ## 3. Benchmarks
