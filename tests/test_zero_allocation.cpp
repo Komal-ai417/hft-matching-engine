@@ -36,10 +36,11 @@
 // heap use-after-free; the zero-allocation legs are additionally run by
 // the Audit flavor in CI.
 #if defined(__has_feature)
-#if __has_feature(address_sanitizer)
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
 #define HFT_ZA_SKIP 1
 #endif
-#elif defined(__SANITIZE_ADDRESS__)
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_LEAK__)
 #define HFT_ZA_SKIP 1
 #endif
 
