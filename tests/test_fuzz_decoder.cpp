@@ -61,7 +61,7 @@ TEST(FuzzDecoder, CapLimitsDecodedCommands) {
     // the decoder must stop after 512.
     auto bytes = make_input(513);
     ASSERT_EQ(bytes.size(), 8208u);
-    ScriptDecoder dec(bytes.data(), bytes.size(), test_cfg(512));
+    ScriptDecoder dec(bytes.data(), bytes.size());
     size_t n = 0;
     DecodedCommand cmd;
     while (dec.next_command(cmd)) ++n;
@@ -70,7 +70,7 @@ TEST(FuzzDecoder, CapLimitsDecodedCommands) {
     EXPECT_EQ(n, 513u);  // decoder itself is uncapped
     EXPECT_EQ(command_count(bytes.size()), 513u);
     // Driver-style loop with cap:
-    ScriptDecoder dec2(bytes.data(), bytes.size(), test_cfg(512));
+    ScriptDecoder dec2(bytes.data(), bytes.size());
     size_t capped = 0;
     while (capped < 512 && dec2.next_command(cmd)) ++capped;
     if (capped == 512 && dec2.next_command(cmd)) dec2.mark_cap();
@@ -86,7 +86,7 @@ TEST(FuzzDecoder, TrailingFragmentDiscarded) {
         auto bytes = make_input(2);
         bytes.insert(bytes.end(), full.begin() + 32, full.begin() + 32 + frag);
         ASSERT_EQ(bytes.size(), 32 + frag);
-        ScriptDecoder dec(bytes.data(), bytes.size(), test_cfg());
+        ScriptDecoder dec(bytes.data(), bytes.size());
         size_t n = 0;
         DecodedCommand cmd;
         while (dec.next_command(cmd)) ++n;
@@ -99,7 +99,7 @@ TEST(FuzzDecoder, TrailingFragmentDiscarded) {
 }
 
 TEST(FuzzDecoder, EmptyInputYieldsNothing) {
-    ScriptDecoder dec(nullptr, 0, test_cfg());
+    ScriptDecoder dec(nullptr, 0);
     DecodedCommand cmd;
     EXPECT_FALSE(dec.next_command(cmd));
     EXPECT_FALSE(dec.next_word(cmd.word0));
@@ -111,7 +111,7 @@ TEST(FuzzDecoder, BigEndianWordOrder) {
     // (kind 0/side buy, id 1, qty 51, price 1080).
     const uint8_t rec[16] = {0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x01,
                              0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x04, 0x38};
-    ScriptDecoder dec(rec, sizeof(rec), test_cfg());
+    ScriptDecoder dec(rec, sizeof(rec));
     DecodedCommand cmd;
     ASSERT_TRUE(dec.next_command(cmd));
     EXPECT_EQ(cmd.word0, 0x0000000Au);
@@ -145,10 +145,10 @@ TEST(FuzzDecoder, MapCommandFoldsFieldsIntoSpans) {
 TEST(FuzzDecoder, TwoRunsProduceIdenticalStreams) {
     auto bytes = make_input(64, 7);
     std::vector<DecodedCommand> a, b;
-    ScriptDecoder da(bytes.data(), bytes.size(), test_cfg());
+    ScriptDecoder da(bytes.data(), bytes.size());
     DecodedCommand cmd;
     while (da.next_command(cmd)) a.push_back(cmd);
-    ScriptDecoder db(bytes.data(), bytes.size(), test_cfg());
+    ScriptDecoder db(bytes.data(), bytes.size());
     while (db.next_command(cmd)) b.push_back(cmd);
     ASSERT_EQ(a.size(), 64u);
     ASSERT_EQ(a.size(), b.size());
@@ -157,7 +157,7 @@ TEST(FuzzDecoder, TwoRunsProduceIdenticalStreams) {
 
 TEST(FuzzDecoder, ResetReplaysSameStream) {
     auto bytes = make_input(16);
-    ScriptDecoder dec(bytes.data(), bytes.size(), test_cfg());
+    ScriptDecoder dec(bytes.data(), bytes.size());
     DecodedCommand first, again;
     ASSERT_TRUE(dec.next_command(first));
     dec.reset();

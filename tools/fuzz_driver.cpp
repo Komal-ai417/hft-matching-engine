@@ -92,7 +92,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     OrderBook engine(MAX_ORDER_ID, POOL, MIN_P, MAX_P);
     StdOrderBook ref(MAX_ORDER_ID, POOL, MIN_P, MAX_P);
     const ScriptConfig cfg{ID_SPAN, 50, MIN_P, MAX_P, MAX_COMMANDS};
-    ScriptDecoder dec(data, size, cfg);
+    ScriptDecoder dec(data, size);
 
     std::vector<Trade> et, rt;
     auto ecb = [&](const Trade& t) noexcept { et.push_back(t); };
@@ -118,15 +118,24 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         RejectReason er, rr;
         if (m.kind == 9) {
             // Cancel — both entry points must agree with the reference.
+            // The DIRECT API has no filled_out out-parameter, so on that
+            // branch ef/rf are set to 0 here (a cancel fills nothing);
+            // only the add_order(Cancel) redirect is under the zeroing
+            // contract, and only there is the out-param checked. The old
+            // unconditional check compared the 0xDEAD sentinel on the
+            // direct path — no code ever wrote it — and trapped on legal
+            // inputs (fuzzer-found, first exercised by the clang leg).
             if (direct_cancel) {
                 er = engine.cancel_order(id);
                 rr = ref.cancel_order(id);
+                ef = 0;
+                rf = 0;
             } else {
                 er = engine.add_order(id, OrderType::Cancel, 0, 0, side, ecb, &ef);
                 rr = ref.add_order(id, OrderType::Cancel, 0, 0, side, rcb, &rf);
+                check_eq(ef, 0, "cancel filled_out not zeroed", op, raw);
+                check_eq(rf, 0, "ref cancel filled_out not zeroed", op, raw);
             }
-            check_eq(ef, 0, "cancel filled_out not zeroed", op, raw);
-            check_eq(rf, 0, "ref cancel filled_out not zeroed", op, raw);
         } else if (m.kind == 8) {
             er = engine.add_order(id, OrderType::Market, 0, qty, side, ecb, &ef);
             rr = ref.add_order(id, OrderType::Market, 0, qty, side, rcb, &rf);

@@ -68,8 +68,7 @@ struct DecodedCommand {
 /// stream, and byte-unequal inputs diverge at their first differing word.
 class ScriptDecoder {
    public:
-    ScriptDecoder(const uint8_t* data, size_t size, const ScriptConfig& cfg) noexcept
-        : data_(data), size_(size), cfg_(cfg) {}
+    ScriptDecoder(const uint8_t* data, size_t size) noexcept : data_(data), size_(size) {}
 
     /// Read the next big-endian 32-bit word. Returns false when fewer than
     /// 4 bytes remain (end of complete records); `pos` is unchanged then.
@@ -122,7 +121,6 @@ class ScriptDecoder {
    private:
     const uint8_t* data_;
     size_t size_;
-    ScriptConfig cfg_;
     size_t pos_ = 0;
     size_t decoded_ = 0;
     bool at_cap_ = false;
