@@ -204,6 +204,9 @@ add_executable(hft_tests
     tests/test_std_reference.cpp
     tests/test_api_edges.cpp
     tests/test_journal.cpp
+    tests/test_fuzz_decoder.cpp
+    tests/test_matching_contract.cpp
+    tests/test_zero_allocation.cpp
     tests/test_edge_cases.cpp
     tests/readme_example.cpp
     src/OrderBook.cpp

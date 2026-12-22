@@ -32,8 +32,10 @@ Performance and correctness are critical. All Pull Requests **must** pass the en
   cmake --build build -j$(nproc)
   ctest --test-dir build --output-on-failure
   ```
-  Debug/Audit builds register **112 tests**; Release registers **87**
-  (debug-only cases compile out via `#if HFT_DEBUG_TOOLS`).
+  Current counts (audited): **Debug 182 passed + 1 skipped** (the
+  ZeroAllocation legs skip under ASan), **Audit 186**, **UBSan 186**,
+  **LSan 186**; **Release 152** (debug-only cases compile out via
+  `#if HFT_DEBUG_TOOLS`).
 - **Run Benchmarks:**
   ```bash
   ./build/hft_bench

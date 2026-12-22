@@ -486,4 +486,390 @@ static void BM_WorkloadMix(benchmark::State& state) {
 BENCHMARK_TEMPLATE(BM_WorkloadMix, OrderBook)->Args({90, 5})->Args({50, 25})->Args({10, 80});
 BENCHMARK_TEMPLATE(BM_WorkloadMix, StdOrderBook)->Args({90, 5})->Args({50, 25})->Args({10, 80});
 
+// ============================================================
+// 16. Untimed verification of every scenario's workload contract.
+//     A benchmark number produced by the wrong code path (a bounce on
+//     OutOfBoundsOrderId/PoolExhausted, a cancel that never landed, a
+//     match that never filled) is worse than no number. verify_bench()
+//     replays each scenario's command stream untimed with counters and
+//     hard-fails on any divergence from the designed workload. It runs
+//     at process start (before any timing) via a static initializer.
+// ============================================================
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+
+[[noreturn]] void bench_contract_violated(const char* scenario, const char* what) {
+    std::fprintf(stderr, "[hft_bench] CONTRACT VIOLATION in %s: %s\n", scenario, what);
+    std::exit(4);
+}
+#define BVERIFY(cond, what)                                        \
+    do {                                                           \
+        if (!(cond)) bench_contract_violated(scenario_name, what); \
+    } while (0)
+
+void verify_bench_scenarios() {
+    const char* scenario_name = "startup-verification";
+
+    // 1. Passive insertion: replay a fixed window of the benchmark's stream
+    //    (ids 1..999'999, all below the 9.99M rollover boundary) — every add
+    //    rests; none rejected. The count is exact for the replayed window.
+    {
+        scenario_name = "BM_AddOrder_NoMatch";
+        hft::OrderBook ob(10'000'000, 10'000'000, 0, 2000);
+        uint64_t rest = 0, rejected = 0;
+        constexpr uint64_t N = 999'999;
+        for (hft::OrderId id = 1; id <= N; ++id) {
+            if (ob.add_order(id, hft::OrderType::Limit, 100, 10, hft::Side::Sell, [](const hft::Trade&) noexcept {}) ==
+                hft::RejectReason::Accepted)
+                ++rest;
+            else
+                ++rejected;
+        }
+        BVERIFY(rest == N, "passive-insert replay: rest count wrong");
+        BVERIFY(rejected == 0, "passive-insert replay: unexpected rejection");
+        BVERIFY(ob.active_order_count() == N, "passive-insert replay: resting count wrong");
+    }
+
+    // 2. Deep-book matching: each iteration's sell rests then the buy at
+    //    15'000 fully consumes it — trades = iterations, residue = 0.
+    {
+        scenario_name = "BM_Matching_DeepBook";
+        hft::OrderBook ob(10'000'000, 10'000'000, 0, 20'000);
+        uint64_t fills = 0;
+        for (int64_t i = 0; i < 5'000; ++i) {
+            (void)ob.add_order(static_cast<hft::OrderId>(i + 1), hft::OrderType::Limit,
+                               10'000 + static_cast<hft::Price>(i % 5'000), 10, hft::Side::Sell,
+                               [](const hft::Trade&) noexcept {});
+        }
+        for (int64_t m = 0; m < 10'000; ++m) {
+            hft::OrderId sell_id = 5'001 + (m % 100'000) * 2;
+            hft::OrderId buy_id = sell_id + 1;
+            (void)ob.add_order(sell_id, hft::OrderType::Limit, 10'000 + static_cast<hft::Price>(m % 5'000), 10,
+                               hft::Side::Sell, [](const hft::Trade&) noexcept {});
+            uint64_t before = fills;
+            (void)ob.add_order(buy_id, hft::OrderType::Limit, 15'000, 10, hft::Side::Buy,
+                               [&](const hft::Trade&) noexcept { ++fills; });
+            BVERIFY(fills == before + 1, "deep-book match did not fill exactly one maker");
+        }
+        BVERIFY(ob.active_order_count() == 5'000, "deep-book: base seed drained by the replay");
+    }
+
+    // 3. Batch match: 25 adds then one aggressive buy of 250 — 25 trades.
+    {
+        scenario_name = "BM_BatchMatching";
+        hft::OrderBook ob(10'000'000, 10'000'000, 0, 2000);
+        constexpr int BATCH = 25;
+        for (uint64_t b = 0; b < 200; ++b) {
+            hft::OrderId base = 1 + (b % 100'000) * (BATCH + 1);
+            for (int i = 0; i < BATCH; ++i) {
+                (void)ob.add_order(base + i, hft::OrderType::Limit, 100, 10, hft::Side::Sell,
+                                   [](const hft::Trade&) noexcept {});
+            }
+            uint64_t trades = 0;
+            (void)ob.add_order(base + BATCH, hft::OrderType::Limit, 100, 10 * BATCH, hft::Side::Buy,
+                               [&](const hft::Trade&) noexcept { ++trades; });
+            BVERIFY(trades == BATCH, "batch match did not fill all 25 makers");
+            BVERIFY(ob.active_order_count() == 0, "batch match left residue");
+        }
+    }
+
+    // 4. Add-and-cancel: every add rests and every cancel lands.
+    {
+        scenario_name = "BM_AddAndCancel";
+        hft::OrderBook ob(10'000'000, 10'000'000, 0, 2000);
+        for (uint64_t i = 0; i < 100'000; ++i) {
+            hft::OrderId id = 1 + (i % 100'000);
+            BVERIFY(ob.add_order(id, hft::OrderType::Limit, 100, 10, hft::Side::Sell,
+                                 [](const hft::Trade&) noexcept {}) == hft::RejectReason::Accepted,
+                    "add-and-cancel: add not accepted");
+            BVERIFY(ob.cancel_order(id) == hft::RejectReason::Accepted, "add-and-cancel: cancel not accepted");
+        }
+    }
+
+    // 5. Cancel-in-deep-book: the interleaved add+cancel always lands.
+    {
+        scenario_name = "BM_CancelInDeepBook";
+        hft::OrderBook ob(10'000'000, 10'000'000, 0, 20'000);
+        for (int64_t i = 1; i <= 5'000; ++i) {
+            (void)ob.add_order(static_cast<hft::OrderId>(i), hft::OrderType::Limit,
+                               10'000 + static_cast<hft::Price>(i % 5'000), 10, hft::Side::Sell,
+                               [](const hft::Trade&) noexcept {});
+        }
+        for (uint64_t i = 0; i < 100'000; ++i) {
+            hft::OrderId id = 5'001 + (i % 100'000);
+            (void)ob.add_order(id, hft::OrderType::Limit, 10'000 + static_cast<hft::Price>(i % 5'000), 10,
+                               hft::Side::Sell, [](const hft::Trade&) noexcept {});
+            BVERIFY(ob.cancel_order(id) == hft::RejectReason::Accepted, "deep-book cancel not accepted");
+        }
+    }
+
+    // 6. Market order deep book: each market buy consumes exactly one maker.
+    {
+        scenario_name = "BM_MarketOrder_DeepBook";
+        hft::OrderBook ob(10'000'000, 10'000'000, 0, 20'000);
+        for (int64_t i = 0; i < 5'000; ++i) {
+            (void)ob.add_order(static_cast<hft::OrderId>(i + 1), hft::OrderType::Limit,
+                               10'000 + static_cast<hft::Price>(i % 5'000), 10, hft::Side::Sell,
+                               [](const hft::Trade&) noexcept {});
+        }
+        for (uint64_t m = 0; m < 10'000; ++m) {
+            hft::OrderId sell_id = 5'001 + (m % 100'000) * 2;
+            (void)ob.add_order(sell_id, hft::OrderType::Limit, 10'000 + static_cast<hft::Price>(m % 5'000), 10,
+                               hft::Side::Sell, [](const hft::Trade&) noexcept {});
+            uint64_t trades = 0;
+            (void)ob.add_order(sell_id + 1, hft::OrderType::Market, 0, 10, hft::Side::Buy,
+                               [&](const hft::Trade&) noexcept { ++trades; });
+            BVERIFY(trades >= 1, "market order produced no fill");
+        }
+    }
+
+    // 7. Sweep: LEVELS adds + one taker of 10*LEVELS — LEVELS trades, residue 0.
+    {
+        scenario_name = "BM_SweepMultipleLevels";
+        hft::OrderBook ob(10'000'000, 10'000'000, 0, 2000);
+        constexpr int LEVELS = 50;
+        for (uint64_t s = 0; s < 100; ++s) {
+            hft::OrderId sweep_base = 1 + (s % 10'000) * (LEVELS + 1);
+            for (int lvl = 0; lvl < LEVELS; ++lvl) {
+                (void)ob.add_order(sweep_base + lvl, hft::OrderType::Limit, 100 + lvl, 10, hft::Side::Sell,
+                                   [](const hft::Trade&) noexcept {});
+            }
+            uint64_t trades = 0;
+            (void)ob.add_order(sweep_base + LEVELS, hft::OrderType::Limit, 200, 10 * LEVELS, hft::Side::Buy,
+                               [&](const hft::Trade&) noexcept { ++trades; });
+            BVERIFY(trades == LEVELS, "sweep did not fill every level");
+            BVERIFY(ob.active_order_count() == 0, "sweep left residue");
+        }
+    }
+
+    // 8. Wide-spread matching: same shape as scenario 2 over 10k levels.
+    {
+        scenario_name = "BM_WideSpreadMatching";
+        hft::OrderBook ob(10'000'000, 10'000'000, 0, 20'000);
+        for (int64_t i = 0; i < 10'000; ++i) {
+            (void)ob.add_order(static_cast<hft::OrderId>(i + 1), hft::OrderType::Limit,
+                               5'000 + static_cast<hft::Price>(i % 10'000), 10, hft::Side::Sell,
+                               [](const hft::Trade&) noexcept {});
+        }
+        for (uint64_t m = 0; m < 10'000; ++m) {
+            hft::OrderId sell_id = 10'001 + (m % 100'000) * 2;
+            (void)ob.add_order(sell_id, hft::OrderType::Limit, 5'000 + static_cast<hft::Price>(m % 10'000), 10,
+                               hft::Side::Sell, [](const hft::Trade&) noexcept {});
+            uint64_t before = 0;
+            hft::Quantity filled = 0xDEAD;
+            BVERIFY(ob.add_order(
+                        sell_id + 1, hft::OrderType::Limit, 15'000, 10, hft::Side::Buy,
+                        [&](const hft::Trade&) noexcept { ++before; }, &filled) == hft::RejectReason::Accepted,
+                    "wide-spread taker not accepted");
+            BVERIFY(filled == 10, "wide-spread taker not fully filled");
+            (void)before;
+        }
+    }
+
+    // 9. Mixed workload: verify the three branches land as designed.
+    {
+        scenario_name = "BM_MixedWorkload";
+        hft::OrderBook ob(10'000'000, 10'000'000, 0, 5000);
+        uint64_t i = 0;
+        size_t branch_add = 0, branch_match = 0, branch_cancel = 0;
+        for (uint64_t n = 0; n < 100'000; ++n) {
+            uint64_t op = i % 10;
+            hft::OrderId current_id = 1 + (i % 100'000);
+            if (op < 5) {
+                ++branch_add;
+                BVERIFY(ob.add_order(current_id, hft::OrderType::Limit, 1000 + (i % 200), 10, hft::Side::Sell,
+                                     [](const hft::Trade&) noexcept {}) == hft::RejectReason::Accepted,
+                        "mixed: passive add not accepted");
+            } else if (op < 7) {
+                ++branch_match;
+                BVERIFY(ob.add_order(current_id, hft::OrderType::Limit, 1200, 10, hft::Side::Buy,
+                                     [](const hft::Trade&) noexcept {}) == hft::RejectReason::Accepted,
+                        "mixed: aggressive buy not accepted");
+            } else {
+                ++branch_cancel;
+                (void)ob.cancel_order(1 + ((i + 99'995) % 100'000));  // miss expected: may or may not land
+            }
+            ++i;
+        }
+        BVERIFY(branch_add + branch_match + branch_cancel == 100'000, "mixed: branch accounting broken");
+        BVERIFY(branch_add == 50'000 && branch_match == 20'000, "mixed: proportions wrong");
+    }
+
+    // 10. Churn: verify the storm + cancels + fragmented adds as in rdtsc.
+    {
+        scenario_name = "BM_Churn";
+        struct FastRng {
+            uint64_t s = 0x1234'5678'9ABC'DEF0ULL;
+            uint32_t next() {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                return static_cast<uint32_t>(s * 0x2545F4914F6CDD1DULL >> 32);
+            }
+            uint32_t next(uint32_t max) { return max ? next() % max : 0; }
+        };
+        FastRng rng;
+        hft::OrderBook ob(200'010, 150'010, 0, 20'000);
+        std::vector<hft::OrderId> ids;
+        ids.reserve(100'000);
+        for (uint32_t i = 1; i <= 100'000; ++i) {
+            (void)ob.add_order(i, hft::OrderType::Limit, 1000 + rng.next(10'000), 10,
+                               rng.next(2) ? hft::Side::Buy : hft::Side::Sell, [](const hft::Trade&) noexcept {});
+            ids.push_back(i);
+        }
+        for (size_t i = ids.size() - 1; i > 0; --i) {
+            size_t j = rng.next(static_cast<uint32_t>(i + 1));
+            std::swap(ids[i], ids[j]);
+        }
+        size_t expected = 0, landed = 0;
+        for (size_t i = 0; i < ids.size() / 2; ++i) {
+            if (ob.order_exists(ids[i])) ++expected;
+            if (ob.cancel_order(ids[i]) == hft::RejectReason::Accepted) ++landed;
+        }
+        BVERIFY(landed == expected, "churn: cancel outcomes diverged from resting state");
+    }
+
+    // 11. Allocation path: add+cancel at the same price, ID rollover at 1M.
+    {
+        scenario_name = "BM_AllocationPath";
+        hft::OrderBook ob(1'000'010, 1'000'010, 0, 2000);
+        hft::OrderId id = 1;
+        for (uint64_t n = 0; n < 1'000'000; ++n) {
+            BVERIFY(ob.add_order(id, hft::OrderType::Limit, 1000, 10, hft::Side::Sell,
+                                 [](const hft::Trade&) noexcept {}) == hft::RejectReason::Accepted,
+                    "alloc-path: add not accepted");
+            BVERIFY(ob.cancel_order(id) == hft::RejectReason::Accepted, "alloc-path: cancel not accepted");
+            if (++id > 1'000'000) id = 1;  // IDs are free again after cancel
+        }
+    }
+
+    // 12. Branch predictability: alternating cross/no-cross, cancel after each.
+    {
+        scenario_name = "BM_BranchPredictability";
+        hft::OrderBook ob(2'000'010, 1'000'010, 0, 4000);
+        (void)ob.add_order(1, hft::OrderType::Limit, 1000, 1'000'000, hft::Side::Buy,
+                           [](const hft::Trade&) noexcept {});
+        (void)ob.add_order(2, hft::OrderType::Limit, 3000, 1'000'000, hft::Side::Sell,
+                           [](const hft::Trade&) noexcept {});
+        hft::OrderId id = 10;
+        bool cross = false;
+        for (uint64_t n = 0; n < 100'000; ++n) {
+            hft::Price p = cross ? 1000 : 2999;
+            hft::Quantity filled = 0xDEAD;
+            BVERIFY(ob.add_order(
+                        id, hft::OrderType::Limit, p, 1, hft::Side::Sell, [](const hft::Trade&) noexcept {}, &filled) ==
+                        hft::RejectReason::Accepted,
+                    "branch: add not accepted");
+            if (cross) {
+                // qty-1 crossing sell fully consumes into the resting bid's
+                // 1,000,000 — nothing rests, so the following cancel misses.
+                BVERIFY(filled == 1, "branch: crossing sell did not fill");
+                BVERIFY(!ob.order_exists(id), "branch: fully-filled sell must not rest");
+                BVERIFY(ob.cancel_order(id) == hft::RejectReason::CancelFailed,
+                        "branch: cancel of fully-filled sell must miss");
+            } else {
+                BVERIFY(filled == 0, "branch: non-crossing sell filled unexpectedly");
+                BVERIFY(ob.order_exists(id), "branch: non-crossing sell must rest");
+                BVERIFY(ob.cancel_order(id) == hft::RejectReason::Accepted, "branch: cancel not accepted");
+            }
+            cross = !cross;
+            ++id;
+        }
+    }
+
+    // 13. Cache locality (hot/cold): adds + cancels, all land.
+    {
+        scenario_name = "BM_CacheLocality";
+        for (int hot : {1, 0}) {
+            hft::OrderBook ob(1'000'010, 1'000'010, 0, 4000);
+            hft::OrderId id = 1;
+            uint32_t rotator = 0;
+            for (uint64_t n = 0; n < 100'000; ++n) {
+                hft::Price p = hot ? 1000 : (500 + (rotator++ % 2000));
+                BVERIFY(ob.add_order(id, hft::OrderType::Limit, p, 10, hft::Side::Sell,
+                                     [](const hft::Trade&) noexcept {}) == hft::RejectReason::Accepted,
+                        "locality: add not accepted");
+                BVERIFY(ob.cancel_order(id) == hft::RejectReason::Accepted, "locality: cancel not accepted");
+                ++id;
+            }
+        }
+    }
+
+    // 14. Book-depth scaling: maker at the touch + taker; trades == matches.
+    {
+        scenario_name = "BM_BookDepthScaling";
+        for (int64_t depth : {10, 100}) {
+            hft::OrderBook ob(2'000'010, 2'000'010, 0, 20'000);
+            hft::OrderId id = 1;
+            for (int64_t i = 0; i < depth; ++i) {
+                (void)ob.add_order(id++, hft::OrderType::Limit, 10'000 + static_cast<hft::Price>(i), 10,
+                                   hft::Side::Sell, [](const hft::Trade&) noexcept {});
+            }
+            for (uint64_t m = 0; m < 10'000; ++m) {
+                hft::OrderId maker = 1'500'000 + (m % 100'000) * 2;
+                (void)ob.add_order(maker, hft::OrderType::Limit, 10'000, 10, hft::Side::Sell,
+                                   [](const hft::Trade&) noexcept {});
+                hft::Quantity filled = 0xDEAD;
+                BVERIFY(ob.add_order(
+                            maker + 1, hft::OrderType::Limit, 10'000, 10, hft::Side::Buy,
+                            [](const hft::Trade&) noexcept {}, &filled) == hft::RejectReason::Accepted,
+                        "depth: taker not accepted");
+                BVERIFY(filled == 10, "depth: taker not fully filled");
+            }
+        }
+    }
+
+    // 15. Workload mix (parameterized): all three branches land.
+    {
+        scenario_name = "BM_WorkloadMix";
+        struct FastRng {
+            uint64_t s = 0xC0FF'EE11'2233'4455ULL;
+            uint32_t next() {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                return static_cast<uint32_t>(s * 0x2545F4914F6CDD1DULL >> 32);
+            }
+            uint32_t next(uint32_t max) { return max ? next() % max : 0; }
+        };
+        for (auto [ip, mp] : std::vector<std::pair<int, int>>{{90, 5}, {50, 25}}) {
+            FastRng rng;
+            hft::OrderBook ob(1'000'010, 1'000'010, 0, 5000);
+            hft::OrderId next_id = 1;
+            size_t inserts = 0, matches = 0, cancels = 0, cancel_misses = 0;
+            for (uint64_t n = 0; n < 100'000; ++n) {
+                uint32_t roll = rng.next(100);
+                if (static_cast<int>(roll) < ip) {
+                    ++inserts;
+                    BVERIFY(ob.add_order(next_id++, hft::OrderType::Limit, 1000 + rng.next(200), 10, hft::Side::Sell,
+                                         [](const hft::Trade&) noexcept {}) == hft::RejectReason::Accepted,
+                            "workload-mix: insert not accepted");
+                } else if (static_cast<int>(roll) < ip + mp) {
+                    ++matches;
+                    BVERIFY(ob.add_order(next_id++, hft::OrderType::Limit, 1200, 10, hft::Side::Buy,
+                                         [](const hft::Trade&) noexcept {}) == hft::RejectReason::Accepted,
+                            "workload-mix: match branch not accepted");
+                } else {
+                    if (ob.cancel_order(1 + rng.next(static_cast<uint32_t>(next_id - 1))) ==
+                        hft::RejectReason::Accepted)
+                        ++cancels;
+                    else
+                        ++cancel_misses;
+                }
+            }
+            BVERIFY(inserts + matches + cancels + cancel_misses == 100'000, "workload-mix: op accounting broken");
+        }
+    }
+}
+
+const bool g_bench_verified = [] {
+    verify_bench_scenarios();
+    return true;
+}();
+
+}  // namespace
+
 BENCHMARK_MAIN();

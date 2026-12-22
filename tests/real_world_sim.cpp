@@ -106,6 +106,17 @@ size_t getCurrentMemoryUsage() {
 
 int main(int argc, char* argv[]) {
     const size_t NUM_EVENTS = (argc > 1) ? static_cast<size_t>(std::strtoull(argv[1], nullptr, 10)) : 5'000'000;
+    // Verification mode: run both books over the SAME event stream and check
+    // per-event parity (reject reason, filled quantity, trades in order) plus
+    // per-event book-state parity (best bid/ask, resting count, level counts).
+    // Deterministic (same FastRNG stream), independent of throughput timing,
+    // and exits NONZERO at the first mismatch with the offending command.
+    // Usage: hft_sim <events> verify            # parity check, exit 0 on success
+    //        hft_sim <events> verify selfcheck  # sabotage once; MUST exit 1
+    // The selfcheck leg proves a deliberately mismatched expectation fails
+    // the checker (a verification mode that cannot fail is worthless).
+    const bool VERIFY_MODE = (argc > 2 && std::strcmp(argv[2], "verify") == 0);
+    const bool SELFCHECK = (argc > 3 && std::strcmp(argv[3], "selfcheck") == 0);
 
     std::cout << "========================================================\n";
     std::cout << "      HFT Matching Engine - Real World Simulation       \n";
@@ -175,6 +186,88 @@ int main(int argc, char* argv[]) {
     }
 
     std::cout << "[*] Events generated. Running Simulation...\n\n";
+
+    // ── Deterministic verification pass (untimed) ──────────────────────────
+    // Both books replay the same events; after EVERY event the reject
+    // reason, filled quantity, ordered trades and book state must match.
+    // The first mismatch prints the offending command and exits nonzero.
+    if (VERIFY_MODE) {
+        auto engine = std::make_unique<OrderBook>(next_id + 1, 1'000'000, MIN_PRICE, MAX_PRICE);
+        auto reference = std::make_unique<StdOrderBook>(next_id + 1, 1'000'000, MIN_PRICE, MAX_PRICE);
+
+        std::vector<Trade> et, rt;
+        auto ecb = [&](const Trade& t) noexcept { et.push_back(t); };
+        auto rcb = [&](const Trade& t) noexcept { rt.push_back(t); };
+
+        auto describe = [&](size_t i) {
+            const Event& ev = events[i];
+            const char* kind = ev.type == Event::MM_Quote       ? "MM_Quote"
+                               : ev.type == Event::Retail_Limit ? "Retail_Limit"
+                                                                : "Inst_Sweep";
+            std::printf("  event %zu: %s id=%u side=%s price=%u qty=%u cancel_id=%u\n", i, kind, ev.id,
+                        ev.side == Side::Buy ? "Buy" : "Sell", ev.price, ev.qty, ev.cancel_id);
+        };
+
+        auto fail = [&](size_t i, const char* what) -> int {
+            std::fprintf(stderr, "[VERIFY] MISMATCH at event %zu (%s)\n", i, what);
+            describe(i);
+            // Command prefix for replay (last up-to-20 events, one per line):
+            std::fprintf(stderr, "command prefix (last events):\n");
+            for (size_t j = i > 19 ? i - 19 : 0; j <= i; ++j) describe(j);
+            return 1;
+        };
+
+        // SELFCHECK: sabotage exactly one event's reference result (the
+        // 500th event's trades get a wrong taker id). The parity checker
+        // must detect it at that event and exit nonzero.
+        size_t sabotaged = 0;
+        for (size_t i = 0; i < events.size(); ++i) {
+            const Event& ev = events[i];
+            et.clear();
+            rt.clear();
+            RejectReason er = RejectReason::Accepted, rr = RejectReason::Accepted;
+            Quantity ef = 0, rf = 0;
+
+            if (ev.cancel_id != 0) {
+                er = engine->cancel_order(ev.cancel_id);
+                rr = reference->cancel_order(ev.cancel_id);
+            }
+            if (ev.type == Event::MM_Quote || ev.type == Event::Retail_Limit) {
+                er = engine->add_order(ev.id, OrderType::Limit, ev.price, ev.qty, ev.side, ecb, &ef);
+                rr = reference->add_order(ev.id, OrderType::Limit, ev.price, ev.qty, ev.side, rcb, &rf);
+            } else if (ev.type == Event::Institutional_Sweep) {
+                er = engine->add_order(ev.id, OrderType::Market, 0, ev.qty, ev.side, ecb, &ef);
+                rr = reference->add_order(ev.id, OrderType::Market, 0, ev.qty, ev.side, rcb, &rf);
+            }
+
+            if (SELFCHECK && sabotaged == 0 && !rt.empty()) {
+                // First event that produced a trade: corrupt its expected
+                // taker id. The checker must catch it at THIS event.
+                sabotaged = i + 1;
+                rt[0].taker_id = rt[0].taker_id + 1;  // deliberate wrong expectation
+            }
+            if (er != rr) return fail(i, "reject reason diverged");
+            if (ef != rf) return fail(i, "filled quantity diverged");
+            if (et.size() != rt.size()) return fail(i, "trade count diverged");
+            for (size_t k = 0; k < et.size() && k < rt.size(); ++k) {
+                if (et[k].maker_id != rt[k].maker_id) return fail(i, "trade maker id diverged");
+                if (et[k].taker_id != rt[k].taker_id) return fail(i, "trade taker id diverged");
+                if (et[k].price != rt[k].price) return fail(i, "trade price diverged");
+                if (et[k].quantity != rt[k].quantity) return fail(i, "trade quantity diverged");
+            }
+            // Book-state parity after every event (cheap introspection):
+            if (engine->active_order_count() != reference->active_order_count())
+                return fail(i, "resting count diverged");
+            if (engine->best_bid() != reference->best_bid()) return fail(i, "best bid diverged");
+            if (engine->best_ask() != reference->best_ask()) return fail(i, "best ask diverged");
+            if (engine->price_level_count(Side::Buy) != reference->price_level_count(Side::Buy))
+                return fail(i, "bid level count diverged");
+            if (engine->price_level_count(Side::Sell) != reference->price_level_count(Side::Sell))
+                return fail(i, "ask level count diverged");
+        }
+        std::cout << "[verify] " << events.size() << " events replayed with full engine/reference parity.\n";
+        return 0;
+    }
 
     auto run_sim = [&](auto& book, const char* name, size_t& out_mem) {
         uint64_t total_trades = 0;

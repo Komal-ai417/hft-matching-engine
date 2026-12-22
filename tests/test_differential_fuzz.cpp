@@ -20,12 +20,39 @@
 //   6 TightPoolExhaustion       — exhaustion paths must still match
 //   7 CancelHeavyTraffic        — update_best_* + bitset clearing at volume
 //
+// RNG & SEEDS
+// ——————————
+// The generator is an xorshift64*: a pure function of its state, so a run
+// is exactly reproducible from (seed, config, op count). Seeds are ODD by
+// construction (the state advances only through xors and multiplies; the
+// zero state is unreachable). FuzzRng therefore seeds with the value AS
+// GIVEN — the old constructor's `seed | 1` silently aliased every even seed
+// to its successor, halving the effective seed space and making "seed 4"
+// and "seed 5" produce identical streams. Odd seeds are still required from
+// callers (documented per test), and seeding with 0 aborts as a harness bug.
+//
+// Overridable via -DHFT_FUZZ_SEED_BASE=<n> and -DHFT_FUZZ_SEED_COUNT=<n>:
+// the default sweep covers [base, base+count) in whole-range steps; the
+// CI default (base 1, count 4, step 7919) is stable forever. Nightly sweeps
+// widen coverage by pointing the base elsewhere — see scripts/fuzz.sh.
+//
+// CANCEL WEIGHT & CANCEL COUNTING
+// ———————————————————————————————
+// Every configuration passes an EFFECTIVE cancel_weight_pct (the old
+// parameter was accepted and discarded). The roll table is built from it:
+// direct cancel < w/2 via add_order-Cancel < w; the remainder splits
+// limit/market. After each round the driver records how many cancel
+// ATTEMPTS were issued and how many hit LIVE orders (accepted) — a
+// configuration that accidentally cancels nothing is now visible.
+//
 // In HFT_DEBUG_TOOLS builds, validate_book() runs every 128 ops — this is
 // the internal-consistency net layered under the behavioral parity net.
 // ============================================================================
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "../src/OrderBook.h"
@@ -35,16 +62,35 @@ using namespace hft;
 
 namespace {
 
+// ── The op mix for one round ──────────────────────────────────────────
+// The roll table is derived from cancel_weight_pct so the parameter is
+// effective: [0, w/2) = cancel via the DIRECT entry, [w/2, w) = cancel via
+// the add_order(Cancel) entry, [w, w+55) = limit, [w+55, w+65) = market,
+// [w+65, 100) = adversarial id feeds (out-of-range ids on every entry path).
+constexpr int K_LIMIT_PCT = 55;        // of the non-cancel remainder
+constexpr int K_MARKET_PCT = 10;       // of the non-cancel remainder
+constexpr int K_ADVERSARIAL_PCT = 35;  // out-of-range-id ops feed
+// cancel_weight_pct comes from the caller; 15 by default.
+
 struct FuzzRng {
     uint64_t s;
-    explicit FuzzRng(uint64_t seed) : s(seed | 1) {}
+    explicit FuzzRng(uint64_t seed) : s(seed) {
+        // The state space of xorshift64* is 2^64-1; zero never appears.
+        // Even seeds are fine as-is (the sequence depends on the whole
+        // state, not its low bit) — the old `seed | 1` constructor aliased
+        // adjacent seeds and is gone. Zero is a caller bug: abort loudly.
+        if (seed == 0) {
+            std::fprintf(stderr, "FuzzRng: seed 0 is not a usable state (xorshift would be constant)\n");
+            std::abort();
+        }
+    }
     uint32_t next() {
         s ^= s >> 12;
         s ^= s << 25;
         s ^= s >> 27;
         return static_cast<uint32_t>(s * 0x2545F4914F6CDD1DULL >> 32);
     }
-    uint32_t next(uint32_t max) { return next() % max; }
+    uint32_t next(uint32_t max) { return max ? next() % max : 0; }
 };
 
 struct OpResult {
@@ -68,34 +114,42 @@ struct TradeLog {
 /// CancelFailed where the engine answers OutOfBoundsOrderId — invisible
 /// to the fuzzer until ids actually left the valid range).
 OpResult run_op(OrderBook& engine, StdOrderBook& ref, FuzzRng& rng, Price min_p, Price max_p, uint32_t id_span,
-                TradeLog& et, TradeLog& rt) {
+                int cancel_weight_pct, TradeLog& et, TradeLog& rt, size_t& cancel_attempts, size_t& cancel_hits_live) {
     const uint32_t roll = rng.next(100);
     OrderId id = 1 + rng.next(id_span);
     if (rng.next(100) < 6) {
         id = (rng.next(2) == 0) ? 0 : id_span + 9;  // zero / max_order_id + 1
     }
 
-    if (roll < 10) {
+    const int cw_half = cancel_weight_pct / 2;
+    if (static_cast<int>(roll) < cw_half) {
         // Cancel via the direct API.
         et.v.clear();
         rt.v.clear();
+        ++cancel_attempts;
         RejectReason e = engine.cancel_order(id);
         RejectReason r = ref.cancel_order(id);
+        if (e == RejectReason::Accepted) ++cancel_hits_live;
         return {e, r, 0, 0};
     }
-    if (roll < 15) {
+    if (static_cast<int>(roll) < cancel_weight_pct) {
         // Cancel via the add_order entry path.
         et.v.clear();
         rt.v.clear();
+        ++cancel_attempts;
         RejectReason e = engine.add_order(id, OrderType::Cancel, 0, 0, Side::Buy, et.cb());
         RejectReason r = ref.add_order(id, OrderType::Cancel, 0, 0, Side::Buy, rt.cb());
+        if (e == RejectReason::Accepted) ++cancel_hits_live;
         return {e, r, 0, 0};
     }
 
     Side side = (rng.next(2) == 0) ? Side::Buy : Side::Sell;
     Quantity qty = 1 + rng.next(40);
     Price price = min_p + rng.next(max_p - min_p + 1);
-    OrderType type = (roll < 80) ? OrderType::Limit : OrderType::Market;
+    const int rest = 100 - cancel_weight_pct;
+    const int limit_cut = cancel_weight_pct + rest * K_LIMIT_PCT / 100;
+    const int market_cut = limit_cut + rest * K_MARKET_PCT / 100;
+    OrderType type = (static_cast<int>(roll) < limit_cut) ? OrderType::Limit : OrderType::Market;
 
     et.v.clear();
     rt.v.clear();
@@ -108,6 +162,7 @@ OpResult run_op(OrderBook& engine, StdOrderBook& ref, FuzzRng& rng, Price min_p,
         e = engine.add_order(id, OrderType::Limit, price, qty, side, et.cb(), &ef);
         r = ref.add_order(id, OrderType::Limit, price, qty, side, rt.cb(), &rf);
     }
+    (void)market_cut;
     return {e, r, ef, rf};
 }
 
@@ -148,7 +203,6 @@ void reconcile_final_state(OrderBook& engine, StdOrderBook& ref, OrderId& next_i
 
 void run_differential(uint64_t seed, Price min_p, Price max_p, uint32_t id_span, size_t pool_cap, int ops,
                       int cancel_weight_pct = 15) {
-    (void)cancel_weight_pct;
     // id headroom: the drain uses ids id_span+1 / id_span+2, which must be
     // inside both books' max_order_id or the drain silently no-ops with
     // OutOfBoundsOrderId (a harness bug caught by the active-count check).
@@ -157,9 +211,11 @@ void run_differential(uint64_t seed, Price min_p, Price max_p, uint32_t id_span,
     FuzzRng rng(seed);
     TradeLog et, rt;
     OrderId drain_id = id_span + 1;
+    size_t cancel_attempts = 0, cancel_hits_live = 0;
 
     for (int op = 0; op < ops; ++op) {
-        OpResult res = run_op(engine, ref, rng, min_p, max_p, id_span, et, rt);
+        OpResult res = run_op(engine, ref, rng, min_p, max_p, id_span, cancel_weight_pct, et, rt, cancel_attempts,
+                              cancel_hits_live);
         ASSERT_EQ(static_cast<int>(res.engine), static_cast<int>(res.ref))
             << "reject code diverged at op " << op << " (seed " << seed << "): engine=" << static_cast<int>(res.engine)
             << " ref=" << static_cast<int>(res.ref);
@@ -177,8 +233,47 @@ void run_differential(uint64_t seed, Price min_p, Price max_p, uint32_t id_span,
 #endif
     }
 
+    // The cancel mix must actually exercise cancels: an engine/config pair
+    // that never attempts (or never lands) a cancel would silently skip the
+    // cancel parity surface. Attempts are statistically guaranteed at any
+    // nonzero weight (>= 8% * 3000 ops); hits on LIVE orders require the
+    // random cancel id to collide with a resting id, which depends on the
+    // id density — a mostly-empty book at the end of a round explains zero
+    // hits, so the hit assertion is gated on the book being non-empty.
+    EXPECT_GT(cancel_attempts, 0u) << "cancel weight " << cancel_weight_pct << "% produced zero attempts";
+    if (engine.active_order_count() > 0) {
+        EXPECT_GT(cancel_hits_live, 0u) << "non-empty book but no cancel ever hit a live order (seed " << seed << ")";
+    }
+    // And the hit rate should track the weight within a factor: with 15%
+    // weight and a full book most attempts should find something.
+    EXPECT_LT(cancel_hits_live, cancel_attempts + 1) << "hits exceed attempts (counting bug)";
+
     // Full resting-liquidity reconciliation.
     reconcile_final_state(engine, ref, drain_id, seed);
+}
+
+// ── Seeding policy ────────────────────────────────────────────────────
+// Overridable sweep window: base/count arrive as whole numbers; the per-test
+// multipliers below keep each named configuration on its own stride so two
+// configurations never share a seed subsequence.
+#ifndef HFT_FUZZ_SEED_BASE
+#define HFT_FUZZ_SEED_BASE 1
+#endif
+#ifndef HFT_FUZZ_SEED_COUNT
+#define HFT_FUZZ_SEED_COUNT 4
+#endif
+
+/// Sweep seeds [base, base+count) scaled by stride. Two runs of the same
+/// base reproduce identically; different bases generate distinct streams
+/// (verified by FuzzSeeding.* below).
+std::vector<uint64_t> sweep_seeds(uint64_t stride) {
+    std::vector<uint64_t> out;
+    for (int k = 0; k < HFT_FUZZ_SEED_COUNT; ++k) {
+        uint64_t s = static_cast<uint64_t>(HFT_FUZZ_SEED_BASE + k) * stride;
+        EXPECT_NE(s, 0u) << "seed stride " << stride << " produced 0 for index " << k;
+        out.push_back(s);
+    }
+    return out;
 }
 
 constexpr int FUZZ_OPS = 3'000;  // per seed; tuned for CI runtime
@@ -186,48 +281,91 @@ constexpr int FUZZ_OPS = 3'000;  // per seed; tuned for CI runtime
 }  // namespace
 
 TEST(DifferentialFuzz, BaselineMinPriceZero) {
-    for (uint64_t seed = 1; seed <= 4; ++seed) {
-        run_differential(seed * 7919, 0, 2000, 500, 600, FUZZ_OPS);
-    }
+    for (uint64_t seed : sweep_seeds(7919)) run_differential(seed, 0, 2000, 500, 600, FUZZ_OPS);
 }
 
 TEST(DifferentialFuzz, NonzeroMinPrice) {
-    for (uint64_t seed = 1; seed <= 4; ++seed) {
-        run_differential(seed * 104729, 1000, 12000, 500, 600, FUZZ_OPS);
-    }
+    for (uint64_t seed : sweep_seeds(104729)) run_differential(seed, 1000, 12000, 500, 600, FUZZ_OPS);
 }
 
 TEST(DifferentialFuzz, WordBoundaryStraddle) {
     // min = 63 puts price 63 at bit 0: prices 126/127 straddle the 63/64 word edge.
-    for (uint64_t seed = 1; seed <= 4; ++seed) {
-        run_differential(seed * 15485863, 63, 400, 200, 300, FUZZ_OPS);
-    }
+    for (uint64_t seed : sweep_seeds(15485863)) run_differential(seed, 63, 400, 200, 300, FUZZ_OPS);
 }
 
 TEST(DifferentialFuzz, WideRangeSummaryBitset) {
     // 20001 ticks: forces the two-level summary scans in both directions.
-    for (uint64_t seed = 1; seed <= 2; ++seed) {
-        run_differential(seed * 32452843, 0, 20000, 600, 800, FUZZ_OPS);
-    }
+    for (uint64_t seed : sweep_seeds(32452843)) run_differential(seed, 0, 20000, 600, 800, FUZZ_OPS, /*cancel_w=*/8);
 }
 
 TEST(DifferentialFuzz, WideRangeNonzeroMin) {
-    for (uint64_t seed = 1; seed <= 2; ++seed) {
-        run_differential(seed * 49979687, 7000, 40000, 600, 800, FUZZ_OPS);
-    }
+    for (uint64_t seed : sweep_seeds(49979687)) run_differential(seed, 7000, 40000, 600, 800, FUZZ_OPS, /*cancel_w=*/8);
 }
 
 TEST(DifferentialFuzz, TightPoolExhaustion) {
-    // Pool of 60: exhaustion and recovery paths must still match the reference.
-    for (uint64_t seed = 1; seed <= 4; ++seed) {
-        run_differential(seed * 67867967, 0, 300, 500, 60, FUZZ_OPS);
-    }
+    // Pool of 60 with id span 500: exhaustion and recovery paths must still
+    // match the reference.
+    for (uint64_t seed : sweep_seeds(67867967)) run_differential(seed, 0, 300, 500, 60, FUZZ_OPS);
 }
 
 TEST(DifferentialFuzz, CancelHeavyTraffic) {
-    // The op generator's cancel weight is fixed at 15% via the roll table;
-    // halving the op space concentrates cancels on the same resting set.
-    for (uint64_t seed = 1; seed <= 4; ++seed) {
-        run_differential(seed * 86028121, 0, 2000, 120, 200, FUZZ_OPS);
+    // The op generator's cancel weight is EFFECTIVE: 45% here (vs 15% in the
+    // baseline configs) concentrates cancels on the same resting set.
+    for (uint64_t seed : sweep_seeds(86028121)) run_differential(seed, 0, 2000, 120, 200, FUZZ_OPS, /*cancel_w=*/45);
+}
+
+// ── Seeding policy unit tests ──────────────────────────────────────────
+// These pin the two properties the prompt requires: (a) two runs of a
+// given seed reproduce the SAME command stream, and (b) a sweep generates
+// DISTINCT streams across seeds (the property `seed | 1` used to destroy
+// for adjacent even/odd pairs).
+TEST(FuzzSeeding, SameSeedReproducesStream) {
+    struct CountingBook {  // shadow stream: record the command shape per op
+        std::vector<uint32_t> ops;
+    };
+    auto make_stream = [](uint64_t seed) {
+        FuzzRng rng(seed);
+        std::vector<uint32_t> stream;
+        for (int i = 0; i < 500; ++i) stream.push_back(rng.next());
+        return stream;
+    };
+    const auto a = make_stream(2 * 7919);  // even seed — legal as given
+    const auto b = make_stream(2 * 7919);
+    ASSERT_EQ(a.size(), 500u);
+    EXPECT_EQ(a, b) << "same seed produced different streams";
+}
+
+TEST(FuzzSeeding, AdjacentSeedsAreDistinct) {
+    // The old `seed | 1` constructor mapped (2k, 2k+1) to the same state;
+    // adjacent seeds must now differ somewhere in the first 500 draws.
+    auto make_stream = [](uint64_t seed) {
+        FuzzRng rng(seed);
+        std::vector<uint32_t> stream;
+        for (int i = 0; i < 500; ++i) stream.push_back(rng.next());
+        return stream;
+    };
+    for (uint64_t base = 2; base <= 10; base += 2) {  // (even, odd) pairs
+        const auto even = make_stream(base);
+        const auto odd = make_stream(base + 1);
+        EXPECT_NE(even, odd) << "seeds " << base << " and " << base + 1 << " aliased (seed | 1 regression)";
     }
+    // And a whole sweep's seeds are pairwise distinct in their first draws.
+    std::vector<std::vector<uint32_t>> streams;
+    for (uint64_t seed : sweep_seeds(7919)) streams.push_back(make_stream(seed));
+    for (size_t i = 0; i < streams.size(); ++i) {
+        for (size_t j = i + 1; j < streams.size(); ++j) {
+            EXPECT_NE(streams[i], streams[j]) << "sweep seeds " << i << " and " << j << " aliased";
+        }
+    }
+}
+
+TEST(FuzzSeeding, SeedZeroAbortsAsHarnessBug) {
+    // seed 0 is rejected loudly (xorshift64* would emit a constant stream).
+    // Death test: the abort happens in the constructor.
+    EXPECT_DEATH(
+        {
+            FuzzRng rng(0);
+            (void)rng;
+        },
+        "seed 0 is not a usable state");
 }

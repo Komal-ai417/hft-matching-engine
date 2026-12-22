@@ -230,11 +230,20 @@ of bug can never ship green again.
 ./build/hft_engine
 
 # Full Google Test suite via ctest:
-#   Debug/Audit builds: 150 tests | Release: 116 (debug-only cases compile out)
+#   Debug: 182 passed + 1 skipped* | Audit: 186 | UBSan: 186 | LSan: 186
+#   Release: 152 (debug-only cases compile out)
+#   *ZeroAllocation legs skip under ASan (operator-new override conflicts
+#    with sanitizer interceptors); they run in Audit/Release/UBSan legs.
 ctest --test-dir build --output-on-failure
 
 # Real-world simulation (5M events by default; pass a count to smoke-run)
 ./build/hft_sim 200000
+# Deterministic verification mode: per-event engine/reference parity on
+# best prices, resting counts, fills and reject reasons; exits nonzero at
+# the first mismatch and prints the offending command (add `selfcheck` to
+# prove a deliberately corrupted expectation fails the check):
+./build/hft_sim 200000 verify
+./build/hft_sim 200000 verify selfcheck
 
 # Standalone RDTSC latency harness (p50/p90/p99/p99.9/max cycles per op)
 ./build/hft_rdtsc_bench
@@ -324,7 +333,6 @@ Comprehensive technical documentation is available in the [docs/](docs/) directo
 | [Architecture & Memory Layout](docs/2_Architecture_And_Memory_Layout.md) | Deep-dive into `MemoryPool` mechanics, intrusive linked lists, data structure justifications with $O(1)$ complexity proofs. |
 | [Test Plan & Correctness Matrix](docs/3_Test_Plan_And_Correctness_Matrix.md) | Formal test matrix covering priority logic, boundary inputs, memory safety, and sanitizer CI integration. |
 | [Test Infrastructure & Tooling](docs/5_Test_Infrastructure.md) | Build-flavor matrix, the debugging-aids gear, script recipes, the ten-job CI pipeline (compiler portability matrix incl. the MSVC probe, static analysis, sanitizers, fuzz, Valgrind, performance). |
-| [Invariants & Edge Cases](docs/6_Invariants_And_Edge_Cases.md) | Engine invariants the suite pins, the edge-case catalog, scenarios that are unreachable by construction, and the build-flavor trust notes. |
 | [API Reference](docs/4_API_Reference.md) | Complete reference for all public types, methods, return states, memory layouts, and thread-safety contracts. |
 
 ## Future Enhancements

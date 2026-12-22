@@ -101,6 +101,27 @@ inside the LLVM libc++ layer), not in the engine.
 - **Opt-in pool leak report** (`test_memory_pool.cpp`, POSIX legs):
   `set_pool_leak_report(true)` makes ~MemoryPool report live slots, and the
   default stays silent.
+- **Matching-contract suite** (`test_matching_contract.cpp`, 17 tests): the
+  (16, 3, 99, 101) regression fixture (FIFO after a middle-slot reuse) through
+  both cancel entry points and a different reusing id, mirrored to resting
+  bids; word/summary boundary offsets 62–65 and 4094–4097 exercised through
+  both scan directions after cancels AND trades with best prices queried
+  immediately; a narrow range ending at `UINT32_MAX - 1`; a valid zero bid vs
+  an empty side; bulk-release vs one-by-one-release pool contrasts with
+  immediate reuse; quantities near the 32-bit ceiling; multi-command drains;
+  callback ordering (best-price-first, FIFO within a level); quantity
+  conservation (ΔQ = S − 2F / −F / exact cancel removal); 1,000-sequence
+  short-command enumeration with full parity at every step; and the
+  ID-rename / tick-translation / side-reflection invariances, plus two
+  deliberate wrong-expectation self-proofs (swapped maker, wrong taker id).
+- **Fuzz-decoder suite** (`test_fuzz_decoder.cpp`, 9 tests): the byte-count
+  table (0/15/16/17/31/32/8192/8208 → 0/0/1/1/1/2/512/513), trailing-fragment
+  discard, big-endian word order, field mapping, the command cap and
+  two-run reproducibility.
+- **Zero-allocation suite** (`test_zero_allocation.cpp`, 4 tests): scoped
+  operator-new counters over steady-state hot paths with a POSITIVE
+  CONTROL (a hot path that does allocate is detected; a pure loop reads
+  zero). Skips under ASan (see docs/5).
 - **Edge-case suite** (`test_edge_cases.cpp`, 12 tests): the single-tick
   book geometry (`min_price == max_price`), the zero-capacity pool
   (`max_active_orders == 0`), `filled_out` on the PoolExhausted path (a

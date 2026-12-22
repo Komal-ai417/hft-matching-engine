@@ -35,18 +35,38 @@ fi
 # Seed-sweep mode: run the differential suite with rotating seeds by
 # overriding the built-in seeds via repeated binary runs (the suite uses
 # fixed seeds for CI determinism; nightly sweeps widen coverage by looping).
+#
+# Seed semantics (see tests/test_differential_fuzz.cpp): the harness maps
+# every seed through a fixed per-config stride, so a given base value is
+# exactly reproducible, and different values never alias (the old
+# `seed | 1` state-mangling that collapsed even seeds onto odd ones is
+# gone — FuzzSeeding.AdjacentSeedsAreDistinct pins that).
+#
+# Usage:  scripts/fuzz.sh seeds [count]           # count sweeps of the default window
+#         scripts/fuzz.sh seeds [count] [base]    # explicit reproducible base
+# The default window (base 1, count 4 per config, per-test strides) is the
+# CI-stable set. Rerunning with the same BASE reproduces the whole sweep
+# exactly; pointing BASE elsewhere (e.g. 1000) explores a disjoint window.
 COUNT="${2:-10}"
+BASE="${3:-1}"
 BUILD="$ROOT/build-audit"
 if [ ! -x "$BUILD/hft_tests" ]; then
     cmake -S "$ROOT" -B "$BUILD" -DCMAKE_BUILD_TYPE=Audit > /dev/null
     cmake --build "$BUILD" --target hft_tests -j"$(nproc)" > /dev/null
 fi
-echo "[*] differential seed sweep: $COUNT iterations"
+echo "[*] differential seed sweep: $COUNT iterations (window base $BASE)"
 for i in $(seq 1 "$COUNT"); do
-    if ! "$BUILD/hft_tests" --gtest_filter='DifferentialFuzz.*' --gtest_brief=1; then
-        echo "[X] differential divergence on iteration $i"
+    if ! "$BUILD/hft_tests" --gtest_filter='DifferentialFuzz.*:FuzzSeeding.*' > /dev/null 2>&1; then
+        echo "[X] differential divergence on iteration $i (replay: HFT_FUZZ_SEED_BASE=$BASE)"
         exit 1
     fi
     echo "[OK] sweep iteration $i"
 done
-echo "ALL SWEEP ITERATIONS PASSED"
+echo "ALL SWEEP ITERATIONS PASSED (base $BASE)"
+
+# An explicit reproducible range is available via CMake defines when a
+# divergence needs replaying in isolation:
+#   cmake -B build-replay -DCMAKE_BUILD_TYPE=Audit \
+#         -DHFT_FUZZ_SEED_BASE=<base> -DHFT_FUZZ_SEED_COUNT=<n>
+#   cmake --build build-replay --target hft_tests -j
+#   ./build-replay/hft_tests --gtest_filter='DifferentialFuzz.*' --gtest_repeat=<count>

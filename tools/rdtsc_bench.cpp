@@ -10,6 +10,22 @@
 // to be run:
 //   * pinned to an isolated core (taskset), and
 //   * with Turbo/SpeedStep disabled if absolute numbers matter.
+//
+// BENCHMARK VALIDITY CONTRACT (enforced per scenario before timing):
+//   * Warm-up and measured traffic are sized so that ID space AND pool
+//     capacity cover every measured insertion — a measured "insert" that
+//     bounced on OutOfBoundsOrderId or PoolExhausted would time the
+//     rejection path, not the resting path. The old scenario 1 sized both
+//     at 200'010 while running 210'000 inserts: the count-only replay
+//     produced 190'010 accepts and 9'990 rejections.
+//   * Each scenario runs an UNTIMED verification pass over the same command
+//     stream first: expected accepts, fills, cancels, rejects and residue
+//     are asserted; only then is the timed pass run on a fresh book.
+//   * Per-op sample vectors are recorded and counted BEFORE any
+//     std::move into print_report, so reported n never depends on move
+//     order (the old scenario 2 passed cyc after the move and re-read
+//     cyc.size() — legal but fragile; every scenario now uses a saved n).
+//   * Workload proportions are verified from the roll stream (mixed).
 // ============================================================================
 #include <algorithm>
 #include <chrono>
@@ -97,6 +113,18 @@ void print_report(const char* name, const PercentileReport& r, size_t n, double 
 constexpr Price MIN_P = 0;
 constexpr Price MAX_P = 20000;
 
+/// Verify helper: a benchmark number produced by the wrong code path is
+/// worse than no number — fail the harness loudly instead.
+[[noreturn]] void contract_violated(const char* scenario, const char* what) {
+    std::fprintf(stderr, "[rdtsc_bench] CONTRACT VIOLATION in %s: %s\n", scenario, what);
+    std::exit(3);
+}
+
+#define VERIFY(cond, what)                                   \
+    do {                                                     \
+        if (!(cond)) contract_violated(scenario_name, what); \
+    } while (0)
+
 }  // namespace
 
 int main() {
@@ -111,74 +139,156 @@ int main() {
     const auto noop_cb = [](const Trade&) noexcept {};
 
     // ── 1. Passive insertion ────────────────────────────────────────────
+    // Warmup 10k + measured 200k = 210'000 resting inserts; ID space and
+    // pool both cover 210'010. All measured inserts must REST.
     {
+        const char* scenario_name = "insert (passive limit)";
+        constexpr uint32_t WARMUP = 10'000;
         constexpr uint32_t N = 200'000;
-        OrderBook ob(N + 10, MIN_P, MAX_P);
+        {
+            // Untimed verification pass over the same stream.
+            OrderBook obv(WARMUP + N + 10, WARMUP + N + 10, MIN_P, MAX_P);
+            for (uint32_t i = 1; i <= WARMUP + N; ++i) {
+                RejectReason r = obv.add_order(i, OrderType::Limit, 1000 + (i % 1000), 10, Side::Sell, noop_cb);
+                VERIFY(r == RejectReason::Accepted, "verify: insert not accepted");
+            }
+            VERIFY(obv.active_order_count() == WARMUP + N, "verify: not all inserts resting");
+        }
+        OrderBook ob(WARMUP + N + 10, WARMUP + N + 10, MIN_P, MAX_P);
+        for (uint32_t i = 1; i <= WARMUP; ++i) {  // warmup
+            (void)ob.add_order(i, OrderType::Limit, 1000 + (i % 1000), 10, Side::Sell, noop_cb);
+        }
         std::vector<uint64_t> cyc;
         cyc.reserve(N);
-        for (uint32_t i = 1; i <= 10'000; ++i) {  // warmup
-            (void)ob.add_order(i, OrderType::Limit, 1000 + (i % 1000), 10, Side::Sell, noop_cb);
-        }
-        for (uint32_t i = 10'001; i <= 10'000 + N; ++i) {
+        size_t accepted = 0;
+        for (uint32_t i = WARMUP + 1; i <= WARMUP + N; ++i) {
             uint64_t t0 = rdtscp_begin();
-            (void)ob.add_order(i, OrderType::Limit, 1000 + (i % 1000), 10, Side::Sell, noop_cb);
+            RejectReason r = ob.add_order(i, OrderType::Limit, 1000 + (i % 1000), 10, Side::Sell, noop_cb);
             cyc.push_back(rdtscp_end() - t0);
+            if (r == RejectReason::Accepted) ++accepted;
         }
-        print_report("insert (passive limit)", report(std::move(cyc)), N, tsc_hz);
+        const size_t n = cyc.size();  // saved BEFORE the move
+        VERIFY(accepted == N, "timed: some measured inserts did not rest");
+        VERIFY(ob.active_order_count() == WARMUP + N, "timed: resting count mismatch");
+        print_report(scenario_name, report(std::move(cyc)), n, tsc_hz);
     }
 
     // ── 2. Match (aggressive consume, single maker) ─────────────────────
+    // 100k resting makers, 100k takers each fully consuming one maker.
+    // Pool sizing: at most SEED live makers at any time; ids up to 2*SEED+10.
     {
-        OrderBook ob(400'010, 400'010, MIN_P, MAX_P);
-        for (uint32_t i = 1; i <= 100'000; ++i) {
+        const char* scenario_name = "match (aggressive limit vs 1 maker)";
+        constexpr uint32_t SEED = 100'000;
+        constexpr uint32_t TAKERS = 100'000;
+        {
+            // Untimed verification: every taker must fully consume one maker
+            // and rest nothing; the book ends empty.
+            OrderBook obv(2 * SEED + 10, SEED + 10, MIN_P, MAX_P);
+            for (uint32_t i = 1; i <= SEED; ++i) {
+                RejectReason r = obv.add_order(i, OrderType::Limit, 1000 + (i % 1000), 10, Side::Sell, noop_cb);
+                VERIFY(r == RejectReason::Accepted, "verify: seed insert rejected");
+            }
+            uint64_t fills = 0;
+            auto cb = [&](const Trade& t) noexcept { fills += t.quantity; };
+            for (uint32_t i = 0; i < TAKERS; ++i) {
+                Quantity filled = 0xDEAD;
+                RejectReason r = obv.add_order(SEED + 1 + i, OrderType::Limit, 2000, 10, Side::Buy, cb, &filled);
+                VERIFY(r == RejectReason::Accepted, "verify: taker rejected");
+                VERIFY(filled == 10, "verify: taker not fully filled");
+            }
+            VERIFY(fills == TAKERS * 10ull, "verify: fill quantity accounting broken");
+            VERIFY(obv.active_order_count() == 0, "verify: takers left residue");
+        }
+        OrderBook ob(2 * SEED + 10, SEED + 10, MIN_P, MAX_P);
+        for (uint32_t i = 1; i <= SEED; ++i) {
             (void)ob.add_order(i, OrderType::Limit, 1000 + (i % 1000), 10, Side::Sell, noop_cb);
         }
         std::vector<uint64_t> cyc;
-        cyc.reserve(100'000);
-        for (uint32_t i = 0; i < 100'000; ++i) {
-            OrderId id = 200'001 + i;
+        cyc.reserve(TAKERS);
+        for (uint32_t i = 0; i < TAKERS; ++i) {
+            OrderId id = SEED + 1 + i;
             uint64_t t0 = rdtscp_begin();
             (void)ob.add_order(id, OrderType::Limit, 2000, 10, Side::Buy, noop_cb);
             cyc.push_back(rdtscp_end() - t0);
         }
-        print_report("match (aggressive limit vs 1 maker)", report(std::move(cyc)), cyc.size(), tsc_hz);
+        const size_t n = cyc.size();  // saved BEFORE the move
+        VERIFY(ob.active_order_count() == 0, "timed: residue after match pass");
+        print_report(scenario_name, report(std::move(cyc)), n, tsc_hz);
     }
 
     // ── 3. Sweep (multi-level, 10 levels per taker) ─────────────────────
     {
-        OrderBook ob(40'010, 40'010, MIN_P, MAX_P);
+        const char* scenario_name = "sweep (10 levels per taker)";
+        constexpr int LEVELS = 10;
+        {
+            // Untimed verification: each taker produces exactly LEVELS
+            // trades (5 per level) and rests nothing.
+            OrderBook obv(24'000 + 10, 24'000 + 10, MIN_P, MAX_P);
+            for (uint32_t round = 0; round < 2'000; ++round) {
+                OrderId base = 1 + round * 12;
+                for (int k = 0; k < LEVELS; ++k) {
+                    (void)obv.add_order(base + k, OrderType::Limit, 1000 + k, 5, Side::Sell, noop_cb);
+                }
+                uint64_t trades = 0;
+                auto cb = [&](const Trade&) noexcept { ++trades; };
+                (void)obv.add_order(base + LEVELS, OrderType::Limit, 1200, 50, Side::Buy, cb);
+                VERIFY(trades == LEVELS, "verify: sweep trade count wrong");
+                VERIFY(obv.active_order_count() == 0, "verify: sweep left residue");
+            }
+        }
+        OrderBook ob(24'000 + 10, 24'000 + 10, MIN_P, MAX_P);
         std::vector<uint64_t> cyc;
         cyc.reserve(2'000);
         for (uint32_t round = 0; round < 2'000; ++round) {
             OrderId base = 1 + round * 12;
-            for (int k = 0; k < 10; ++k) {
+            for (int k = 0; k < LEVELS; ++k) {
                 (void)ob.add_order(base + k, OrderType::Limit, 1000 + k, 5, Side::Sell, noop_cb);
             }
             uint64_t t0 = rdtscp_begin();
-            (void)ob.add_order(base + 10, OrderType::Limit, 1200, 50, Side::Buy, noop_cb);
+            (void)ob.add_order(base + LEVELS, OrderType::Limit, 1200, 50, Side::Buy, noop_cb);
             cyc.push_back(rdtscp_end() - t0);
         }
-        print_report("sweep (10 levels per taker)", report(std::move(cyc)), cyc.size(), tsc_hz);
+        const size_t n = cyc.size();
+        print_report(scenario_name, report(std::move(cyc)), n, tsc_hz);
     }
 
-    // ── 4. Cancel ────────────────────────────────────────────────────────
+    // ── 4. Cancel (resting order) ────────────────────────────────────────
     {
-        OrderBook ob(210'010, 210'010, MIN_P, MAX_P);
-        for (uint32_t i = 1; i <= 200'000; ++i) {
+        const char* scenario_name = "cancel (resting order)";
+        constexpr uint32_t SEED = 200'000;
+        {
+            // Untimed verification: every cancel must be Accepted.
+            OrderBook obv(SEED + 10, SEED + 10, MIN_P, MAX_P);
+            for (uint32_t i = 1; i <= SEED; ++i) {
+                (void)obv.add_order(i, OrderType::Limit, 1000 + (i % 1000), 10, Side::Sell, noop_cb);
+            }
+            for (uint32_t i = 1; i <= SEED; ++i) {
+                RejectReason r = obv.cancel_order(i);
+                VERIFY(r == RejectReason::Accepted, "verify: cancel not accepted");
+            }
+            VERIFY(obv.active_order_count() == 0, "verify: cancels left residue");
+        }
+        OrderBook ob(SEED + 10, SEED + 10, MIN_P, MAX_P);
+        for (uint32_t i = 1; i <= SEED; ++i) {
             (void)ob.add_order(i, OrderType::Limit, 1000 + (i % 1000), 10, Side::Sell, noop_cb);
         }
         std::vector<uint64_t> cyc;
-        cyc.reserve(200'000);
-        for (uint32_t i = 1; i <= 200'000; ++i) {
+        cyc.reserve(SEED);
+        size_t accepted = 0;
+        for (uint32_t i = 1; i <= SEED; ++i) {
             uint64_t t0 = rdtscp_begin();
-            (void)ob.cancel_order(i);
+            RejectReason r = ob.cancel_order(i);
             cyc.push_back(rdtscp_end() - t0);
+            if (r == RejectReason::Accepted) ++accepted;
         }
-        print_report("cancel (resting order)", report(std::move(cyc)), cyc.size(), tsc_hz);
+        const size_t n = cyc.size();
+        VERIFY(accepted == SEED, "timed: some measured cancels not accepted");
+        print_report(scenario_name, report(std::move(cyc)), n, tsc_hz);
     }
 
     // ── 5. Churn fragmentation ─────────────────────────────────────────
     {
+        const char* scenario_name = "churn (adds on fragmented pool)";
         struct FastRng {
             uint64_t s = 0x1234'5678'9ABC'DEF0ULL;
             uint32_t next() {
@@ -189,6 +299,49 @@ int main() {
             }
             uint32_t next(uint32_t max) { return max ? next() % max : 0; }
         };
+        {
+            // Untimed verification with the scenario's TRUE semantics: the
+            // add storm contains orders that CROSS resting opposite-side
+            // orders (prices 1000..11000 on both sides), so some added ids
+            // match and never rest. The honest contract per command:
+            //   * every add is Accepted (limit orders cross-or-rest; the
+            //     pool never exhausts at these occupancies);
+            //   * a cancel of a RESTING id is Accepted, of a non-resting id
+            //     is CancelFailed — the expected count is derived from
+            //     order_exists at cancel time, not assumed.
+            // The 10k measured adds may also cross (they are sells against
+            // surviving bids) — that is the scenario as designed; the
+            // measurement covers add_order on a fragmented pool, crossing
+            // or not, like the original.
+            FastRng vrng;
+            OrderBook obv(200'010, 150'010, MIN_P, MAX_P);
+            std::vector<OrderId> ids;
+            ids.reserve(100'000);
+            for (uint32_t i = 1; i <= 100'000; ++i) {
+                RejectReason r = obv.add_order(i, OrderType::Limit, 1000 + vrng.next(10'000), 10,
+                                               vrng.next(2) ? Side::Buy : Side::Sell, noop_cb);
+                VERIFY(r == RejectReason::Accepted, "verify: storm add not accepted");
+                ids.push_back(i);
+            }
+            for (size_t i = ids.size() - 1; i > 0; --i) {
+                size_t j = vrng.next(static_cast<uint32_t>(i + 1));
+                std::swap(ids[i], ids[j]);
+            }
+            size_t expected_cancels = 0;
+            size_t cancels_ok = 0;
+            for (size_t i = 0; i < ids.size() / 2; ++i) {
+                if (obv.order_exists(ids[i])) ++expected_cancels;  // snapshot BEFORE canceling
+                if (obv.cancel_order(ids[i]) == RejectReason::Accepted) ++cancels_ok;
+            }
+            VERIFY(cancels_ok == expected_cancels, "verify: cancel outcomes diverged from resting state");
+            size_t accepted = 0;
+            for (uint32_t i = 0; i < 10'000; ++i) {
+                if (obv.add_order(150'001 + i, OrderType::Limit, 1000 + vrng.next(10'000), 10, Side::Sell, noop_cb) ==
+                    RejectReason::Accepted)
+                    ++accepted;
+            }
+            VERIFY(accepted == 10'000, "verify: fragmented adds not all accepted");
+        }
         FastRng rng;
         OrderBook ob(200'010, 150'010, MIN_P, MAX_P);
         std::vector<OrderId> ids;
@@ -207,17 +360,22 @@ int main() {
         }
         std::vector<uint64_t> cyc;
         cyc.reserve(10'000);
+        size_t accepted = 0;
         for (uint32_t i = 0; i < 10'000; ++i) {  // adds on the fragmented pool
             OrderId id = 150'001 + i;
             uint64_t t0 = rdtscp_begin();
-            (void)ob.add_order(id, OrderType::Limit, 1000 + rng.next(10'000), 10, Side::Sell, noop_cb);
+            RejectReason r = ob.add_order(id, OrderType::Limit, 1000 + rng.next(10'000), 10, Side::Sell, noop_cb);
             cyc.push_back(rdtscp_end() - t0);
+            if (r == RejectReason::Accepted) ++accepted;
         }
-        print_report("churn (adds on fragmented pool)", report(std::move(cyc)), cyc.size(), tsc_hz);
+        const size_t n = cyc.size();
+        VERIFY(accepted == 10'000, "timed: fragmented adds not all accepted");
+        print_report(scenario_name, report(std::move(cyc)), n, tsc_hz);
     }
 
     // ── 6. Mixed workload (50/25/25) ────────────────────────────────────
     {
+        const char* scenario_name = "mixed (50pct add / 25pct match / 25pct cancel)";
         struct FastRng {
             uint64_t s = 0x0F0F'0F0F'0F0F'0F0FULL;
             uint32_t next() {
@@ -228,6 +386,47 @@ int main() {
             }
             uint32_t next(uint32_t max) { return max ? next() % max : 0; }
         };
+        {
+            // Untimed verification with the scenario's TRUE semantics: an
+            // aggressive buy at 11'000 either matches resting sells below it
+            // OR rests as a bid when the sell side is momentarily empty.
+            // Both outcomes are Accepted; the accounting below counts every
+            // op exactly once by branch, and separately requires that the
+            // run actually produced fills and accepted cancels.
+            FastRng vrng;
+            OrderBook obv(60'010, 60'010, MIN_P, MAX_P);
+            OrderId id = 1;
+            size_t add_branch = 0, match_branch = 0, cancel_branch = 0;
+            size_t adds_ok = 0, match_ok = 0, cancels_ok = 0, cancels_failed = 0;
+            uint64_t fill_qty = 0;
+            auto cb = [&](const Trade& t) noexcept { fill_qty += t.quantity; };
+            for (int i = 0; i < 50'000; ++i) {
+                uint32_t roll = vrng.next(100);
+                if (roll < 50) {
+                    ++add_branch;
+                    if (obv.add_order(id++, OrderType::Limit, 9000 + vrng.next(2000), 10, Side::Sell, noop_cb) ==
+                        RejectReason::Accepted)
+                        ++adds_ok;
+                } else if (roll < 75) {
+                    // Aggressive buy: match-or-rest, always Accepted here.
+                    ++match_branch;
+                    if (obv.add_order(id++, OrderType::Limit, 11'000, 25, Side::Buy, cb) == RejectReason::Accepted)
+                        ++match_ok;
+                } else {
+                    ++cancel_branch;
+                    if (obv.cancel_order(1 + vrng.next(static_cast<uint32_t>(id - 1))) == RejectReason::Accepted)
+                        ++cancels_ok;
+                    else
+                        ++cancels_failed;  // CancelFailed on a non-resting id: the other legal outcome
+                }
+            }
+            VERIFY(add_branch + match_branch + cancel_branch == 50'000, "verify: mixed op accounting broken");
+            VERIFY(adds_ok == add_branch, "verify: a passive add was rejected");
+            VERIFY(match_ok == match_branch, "verify: an aggressive buy was rejected");
+            VERIFY(cancels_ok + cancels_failed == cancel_branch, "verify: a cancel returned an unexpected reason");
+            VERIFY(fill_qty > 0, "verify: mixed workload never produced a fill");
+            VERIFY(cancels_ok > 0, "verify: mixed workload never cancelled");
+        }
         FastRng rng;
         OrderBook ob(60'010, 60'010, MIN_P, MAX_P);
         std::vector<uint64_t> cyc;
@@ -245,7 +444,8 @@ int main() {
             }
             cyc.push_back(rdtscp_end() - t0);
         }
-        print_report("mixed (50pct add / 25pct match / 25pct cancel)", report(std::move(cyc)), cyc.size(), tsc_hz);
+        const size_t n = cyc.size();
+        print_report(scenario_name, report(std::move(cyc)), n, tsc_hz);
     }
 
     std::printf("=== done ===\n");

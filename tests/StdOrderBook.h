@@ -223,6 +223,18 @@ class StdOrderBook {
     [[nodiscard]] size_t side_map_size() const noexcept { return side_map_.size(); }  // leak sentinel
     [[nodiscard]] size_t price_level_count(Side side) const { return side == Side::Buy ? bids_.size() : asks_.size(); }
 
+    // Best-price parity with the engine: the same sentinel conventions
+    // (best_bid 0 when the bid side is empty, best_ask max_price+1 when the
+    // ask side is empty) so parity checks and the simulation's verification
+    // mode can compare them directly. bids_ is a greater-order map (begin()
+    // = highest bid), asks_ ascending (begin() = lowest ask).
+    [[nodiscard]] bool has_bids() const noexcept { return !bids_.empty(); }
+    [[nodiscard]] bool has_asks() const noexcept { return !asks_.empty(); }
+    [[nodiscard]] Price best_bid() const noexcept { return bids_.empty() ? Price{0} : bids_.begin()->first; }
+    [[nodiscard]] Price best_ask() const noexcept {
+        return asks_.empty() ? Price{max_price_ + 1} : asks_.begin()->first;
+    }
+
    private:
     // Red-Black Tree: O(log N) lookup, insert, delete with pointer chasing
     std::map<Price, std::list<StdOrder>, std::greater<Price>> bids_;

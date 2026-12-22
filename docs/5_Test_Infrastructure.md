@@ -58,7 +58,7 @@ which is why CI runs the Audit flavor before any Release artifact ships.
 | `tests/test_memory_pool.cpp` | 24 | Allocation order, exhaustion, LIFO, double-free/out-of-range/chain faults (incl. the out-of-range-tail reproducer), canaries, generations, stats, 10k-op shadow-model property test, opt-in destruction-time leak report |
 | `tests/test_price_level.cpp` | 11 | Direct coverage: append/remove semantics, links both directions, canary, 2k-op shadow-model property test |
 | `tests/test_orderbook_correctness.cpp` | 24 | Nonzero `min_price`, cancel-best across gaps (both sides), queue-position cancels, multi-maker partial fills, wide-range summary scans (>4096 ticks), word-boundary straddles, pool-exhaustion invariants, market `filled_out` semantics, 5k-op reconciliation |
-| `tests/test_differential_fuzz.cpp` | 7 configs | Engine vs `StdOrderBook` parity: reject codes, filled qty, full trade streams, resting counts, final-liquidity drains — with `validate_book()` every 128 ops; ~6% of ops feed adversarial out-of-range ids through every entry path |
+| `tests/test_differential_fuzz.cpp` | 7 configs + 3 seeding | Engine vs `StdOrderBook` parity: reject codes, filled qty, full trade streams (incl. taker id), resting counts, final-liquidity drains — with `validate_book()` every 128 ops; ~6% of ops feed adversarial out-of-range ids through every entry path. The cancel weight is EFFECTIVE (roll table derived from the parameter; attempts and live hits counted per round). Seeding: xorshift64* seeded as given (no `seed|1` aliasing — adjacent seeds provably distinct), overridable window via `-DHFT_FUZZ_SEED_BASE=<n> -DHFT_FUZZ_SEED_COUNT=<n>` for one-command replay (see scripts/fuzz.sh) |
 | `tests/test_debug_aids.cpp` | 9 | Journal sequence fidelity (incl. the `JournalCancelEntriesRecordTrueSide` post-deallocation regression), both latches, fault-handler plumbing, validate_book across a 2k-op scenario matrix |
 | `tests/test_std_reference.cpp` | 8 | The reference oracle itself: the `side_map_` leak sentinel, validation parity, market remainder, exhaustion, and the cancel-id-bounds parity regressions (oracle vs engine, both entry paths) |
 | `tests/test_api_edges.cpp` | 15 | API-edge contracts: empty-book sentinels, `order_exists` bounds, out-of-range level getters, `filled_out` zeroed on every rejection path, ignored-argument contracts (Market price / Cancel price+qty+side), uint64-level-total slow path, sell-side taker remainder, move-assign, Order record init, and the four construction-time death tests |
@@ -66,7 +66,11 @@ which is why CI runs the Audit flavor before any Release artifact ships.
 | `tests/readme_example.cpp` | 1 | A compile-guard for the README API example: the same calls against the enforced noexcept-callback contract |
 | `tests/test_edge_cases.cpp` | 12 | Geometry and API boundaries: single-tick book, zero-capacity pool, `filled_out` on PoolExhausted (crossing-taker reachability), FIFO across partial fills, successive partial fills, best-price stability, validation precedence, oracle sell-side `side_map_` bookkeeping, foreign-thread `cancel_order`, re-entrancy via `add_order(Cancel)` |
 
-Counts: **150 tests in Debug/Audit**, **116 in Release** (debug-only cases
+| `tests/test_matching_contract.cpp` | 17 | The matching-contract matrix: fixture + mirrors, boundary offsets both scan directions, pool contrasts, conservation, enumeration, invariances, wrong-expectation self-proofs |
+| `tests/test_fuzz_decoder.cpp` | 9 | The fuzz input decoder: byte-count table, trailing fragments, word order, mapping, cap, reproducibility |
+| `tests/test_zero_allocation.cpp` | 4 (+1 skip note) | Steady-state zero-allocation legs + positive control; skips under ASan (operator-new override conflicts with ASan interceptors) |
+
+Counts: **Debug 182 passed + 1 skipped, Audit 186, UBSan/LSan 186**, **152 in Release** (debug-only cases
 compile out via `#if HFT_DEBUG_TOOLS`).
 
 ## 3. Benchmarks
@@ -164,7 +168,8 @@ divergence traps with the offending input preserved. Build with:
 
 ```bash
 scripts/fuzz.sh libfuzzer 300   # 5 minutes of continuous fuzzing
-scripts/fuzz.sh seeds 20        # g++ fallback: 20 seed-sweep iterations
+scripts/fuzz.sh seeds 20        # g++ fallback: 20 seed-sweep iterations (default window)
+scripts/fuzz.sh seeds 20 1000    # explicit reproducible base: a disjoint window
 ```
 
 ## 7. Coverage
