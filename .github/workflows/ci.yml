@@ -534,8 +534,15 @@ jobs:
 
       - name: Configure + build (RelWithDebInfo, gcc)
         run: |
+          # HFT_DISABLE_ZA_OVERRIDE: test_zero_allocation's global
+          # operator new/delete override pairs operator-new with free(),
+          # which Memcheck flags as "Mismatched free() / delete" on every
+          # gtest static-init registration (hundreds per run, first exposed
+          # when this leg finally ran). The zero-allocation claim stays
+          # verified in the Audit/Release legs (run-once contract).
           cmake -B build-reldeb -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_COMPILER=g++-13 -DHFT_WERROR=ON
+            -DCMAKE_CXX_COMPILER=g++-13 -DHFT_WERROR=ON \
+            -DCMAKE_CXX_FLAGS="-DHFT_DISABLE_ZA_OVERRIDE"
           cmake --build build-reldeb --target hft_tests hft_engine hft_sim -j"$(nproc)"
 
       - name: Memcheck — full test suite
@@ -940,7 +947,11 @@ jobs:
             ./build-rel/hft_rdtsc_bench 2>&1 | tee perf-out/cachegrind.log
           CG_OUT="$(ls -t cachegrind.out.* 2>/dev/null | head -1 || true)"
           if [ -n "$CG_OUT" ]; then
-            cg_annotate "$CG_OUT" 2>&1 | head -80 | tee perf-out/cg_annotate.txt
+            # sed, not head: head closes the pipe early; valgrind 3.24's
+            # Python cg_annotate dies on BrokenPipeError at exit-flush ->
+            # exit 120 under `set -o pipefail` (the 3.22 Perl version was
+            # immune, so the step broke when noble-updates moved to 3.24).
+            cg_annotate "$CG_OUT" 2>&1 | sed -n '1,80p' | tee perf-out/cg_annotate.txt
             mv "$CG_OUT" perf-out/ || true
           fi
 
@@ -951,7 +962,9 @@ jobs:
           valgrind --tool=callgrind --callgrind-out-file=perf-out/callgrind.out \
             ./build-rel/hft_bench --benchmark_min_time=0.02s \
             --benchmark_filter="${PERF_BENCH_FILTER}" 2>&1 | tee perf-out/callgrind.log
-          callgrind_annotate perf-out/callgrind.out 2>&1 | head -80 | tee perf-out/callgrind_annotate.txt
+          # sed not head — same BrokenPipeError/exit-120 hazard as Cachegrind
+          # (callgrind_annotate is Perl today; Python on newer valgrind).
+          callgrind_annotate perf-out/callgrind.out 2>&1 | sed -n '1,80p' | tee perf-out/callgrind_annotate.txt
 
       # ── Assembly inspection + vectorization report ────────────────────
       - name: Assembly inspection + compiler vectorization report

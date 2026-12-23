@@ -43,6 +43,16 @@
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_LEAK__)
 #define HFT_ZA_SKIP 1
 #endif
+// Valgrind Memcheck builds (-DHFT_DISABLE_ZA_OVERRIDE, set by the CI
+// memcheck leg): the override pairs program-operator-new with std::free,
+// which Memcheck reports as "Mismatched free() / delete" on every gtest
+// static-init registration (hundreds per run). The zero-allocation claim
+// is verified in the Audit/Release legs instead (run-once contract).
+#if defined(HFT_DISABLE_ZA_OVERRIDE)
+#if !defined(HFT_ZA_SKIP)
+#define HFT_ZA_SKIP 1
+#endif
+#endif
 
 #if defined(HFT_ZA_SKIP)
 TEST(ZeroAllocation, SkippedUnderASan) {
