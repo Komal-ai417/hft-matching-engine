@@ -101,12 +101,19 @@ PercentileReport report(std::vector<uint64_t> cycles) {
             sum / static_cast<double>(cycles.size())};
 }
 
+constexpr double million_ops_per_second(double tsc_hz, double cycles_per_op) {
+    return (tsc_hz / 1e6) / cycles_per_op;
+}
+
+// At 2.5 GHz, 50 cycles per operation is 20 ns/op or 50 million operations/s.
+static_assert(million_ops_per_second(2.5e9, 50.0) == 50.0);
+
 void print_report(const char* name, const PercentileReport& r, size_t n, double tsc_hz) {
     std::printf("%-36s n=%-8zu p50=%7.1f p90=%7.1f p99=%7.1f p99.9=%7.1f max=%9.1f mean=%7.1f cycles\n", name, n, r.p50,
                 r.p90, r.p99, r.p999, r.max, r.mean);
     if (tsc_hz > 1e9 && r.mean > 0) {
         std::printf("%-36s    | ~%.1f ns/op mean | ~%.2f M ops/sec (TSC %.3f GHz)\n", "", r.mean / (tsc_hz / 1e9),
-                    (tsc_hz / 1e9) / r.mean, tsc_hz / 1e9);
+                    million_ops_per_second(tsc_hz, r.mean), tsc_hz / 1e9);
     }
 }
 
