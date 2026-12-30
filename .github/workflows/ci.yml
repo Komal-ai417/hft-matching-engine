@@ -122,7 +122,8 @@ defaults:
 env:
   # Quick benchmark filter shared by every comparison leg in `performance`.
   PERF_BENCH_FILTER: "BM_Matching_DeepBook|BM_SweepMultipleLevels|BM_Churn"
-  PERF_MIN_TIME: "0.05s"
+  # Minimum per case for CPU sampling only. Comparison runs keep their own budgets.
+  PERF_MIN_TIME: "0.5s"
 
 jobs:
   # ══════════════════════════════════════════════════════════════════════
@@ -751,10 +752,8 @@ jobs:
   # The comparative tuning legs (compiler / -O / LTO / PGO / -march=native)
   # moved to the NON-BLOCKING `performance-lab` job — this job stays lean
   # enough to sit comfortably inside its timeout on a 2-core runner.
-  # Hosted-runner honesty: Azure VMs expose no PMU, so hardware-counter
-  # events can print `<not supported>` — those steps are best-effort and
-  # every "N/A (virtualized CPU)" is annotated in the report; Cachegrind /
-  # Callgrind / software perf counters provide the VM-safe equivalents.
+  # Hardware events vary by VM. Keep counter measurements independent and
+  # fall back to gperftools if perf cannot supply user-space CPU stacks.
   # For gating-grade ABSOLUTE numbers, pin this workflow to a self-hosted
   # runner (isolcpus, nohz_full) — hosted numbers are comparative only.
   # ══════════════════════════════════════════════════════════════════════
@@ -792,36 +791,11 @@ jobs:
         with:
           packages: numactl valgrind
 
-      - name: Locate perf + probe counter availability
+      - name: Install perf and capture NUMA topology
         run: |
-          # perf: prefer the kernel-matched tools, fall back to generic.
           sudo apt-get install -y -qq "linux-tools-$(uname -r)" \
-            || sudo apt-get install -y -qq linux-tools-generic || true
-          PERFBIN="$(command -v perf || true)"
-          [ -n "$PERFBIN" ] || PERFBIN="$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | sort -V | tail -1 || true)"
-          if [ -n "$PERFBIN" ]; then
-            echo "PERFBIN=$PERFBIN" >> "$GITHUB_ENV"
-            # Live probe so the log shows whether counters work in this VM.
-            # GitHub-hosted runners pin perf_event_paranoid=4 (all perf
-            # access denied to unprivileged processes) — the probe MUST
-            # degrade, never fail the job: the perf steps below gate on
-            # PERF_OK, and rdtsc + Google Benchmark + Cachegrind/Callgrind
-            # still deliver latency/cache/function coverage without PMU.
-            echo "perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo unknown)" \
-              | tee perf-tool-probe.log
-            if "$PERFBIN" stat -e task-clock,page-faults true >perf-probe.tmp 2>&1; then
-              echo "PERF_OK=1" >> "$GITHUB_ENV"
-              head -8 perf-probe.tmp | tee -a perf-tool-probe.log
-            else
-              echo "PERF_OK=0" >> "$GITHUB_ENV"
-              head -8 perf-probe.tmp | tee -a perf-tool-probe.log || true
-              echo "::warning::perf installed but counters BLOCKED (perf_event_paranoid too high — GitHub-hosted runners): perf stat/record/FlameGraph legs skip; rdtsc + benchmark + Cachegrind/Callgrind still cover latency, cache and function analysis"
-            fi
-            rm -f perf-probe.tmp
-          else
-            echo "PERF_OK=0" >> "$GITHUB_ENV"
-            echo "::warning::perf unavailable — perf stat/record legs degrade; Cachegrind/Callgrind still cover cache/branch/function analysis"
-          fi
+            || sudo apt-get install -y -qq linux-tools-generic \
+            || echo "::warning::Could not install perf. CPU profiling can use gperftools."
           numactl --hardware | tee perf-numa-topology.txt || true
           mkdir -p perf-out
 
@@ -866,78 +840,133 @@ jobs:
           "${TS[@]}" ./build-rel/hft_rdtsc_bench 2>&1 | tee perf-out/rdtsc-hot.txt
           echo "[note] cold run = first run after cache drop (worst case); hot run = steady state."
 
-      # ── Linux perf: hardware counters ─────────────────────────────────
-      - name: perf stat — hardware counters (cycles/IPC/cache/branch, -r 3)
-        continue-on-error: true
+      - name: Prepare user-space perf
+        id: perf
         run: |
-          [ "${PERF_OK:-0}" = 1 ] || { echo "::warning::perf counters unavailable (not installed or blocked) — step skipped"; exit 0; }
-          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
-          set -o pipefail
-          "${TS[@]}" "$PERFBIN" stat -r 3 \
+          # Ubuntu's /usr/bin/perf wrapper can exist without a matching tool.
+          perfbin=
+          for bin in /usr/bin/perf /usr/lib/linux-tools/*/perf; do
+            if [[ -x "$bin" ]] && "$bin" --version; then
+              perfbin="$bin"
+              break
+            fi
+          done
+          echo "PERFBIN=${perfbin:-perf}" >> "$GITHUB_ENV"
+          # Keep StdOrderBook in comparisons, but profile only the engine.
+          echo "PROFILE_FILTER=^($PERF_BENCH_FILTER)<OrderBook>$" >> "$GITHUB_ENV"
+          cpu=2
+          if (( $(nproc) < 3 )); then cpu=0; fi
+          echo "PERF_CPU=$cpu" >> "$GITHUB_ENV"
+
+          # Allow per-process user-space events only on the disposable VM.
+          # Keep the workload unprivileged and restore the setting below.
+          original=$(sysctl -n kernel.perf_event_paranoid || echo unknown)
+          echo "perf_event_paranoid=$original" | tee perf-tool-probe.log
+          if [[ -n "$perfbin" && "$RUNNER_ENVIRONMENT" == github-hosted &&
+                "$original" =~ ^[0-9]+$ ]] && (( original > 2 )); then
+            if sudo -n sysctl -qw kernel.perf_event_paranoid=2; then
+              echo "restore=$original" >> "$GITHUB_OUTPUT"
+              sysctl kernel.perf_event_paranoid | tee -a perf-tool-probe.log
+            else
+              echo "::warning::Runner kept its perf policy. Will try profiling with existing permissions."
+            fi
+          fi
+
+      # Each measurement runs independently. A VM without a virtual PMU may
+      # still support software events and cpu-clock sampling.
+      - name: perf stat — hardware counters (cycles/IPC/cache/branch)
+        run: |
+          if ! taskset -c "$PERF_CPU" "$PERFBIN" stat --all-user -r 3 \
             -e cycles,instructions,branches,branch-misses,cache-references,cache-misses,L1-dcache-load-misses,LLC-load-misses,dTLB-load-misses \
             -- ./build-rel/hft_rdtsc_bench 2>&1 | tee perf-out/perf-stat-hw.log \
-            || echo "::warning::some hardware events <not supported> (virtualized CPU: no PMU) — see Cachegrind leg for cache/branch estimates"
-          # Summarize; mark VM-unavailable events explicitly.
-          grep -E "not supported|Performance counter stats|instructions|branch-misses" perf-out/perf-stat-hw.log \
-            | head -30 | tee perf-out/perf-stat-hw-summary.txt || true
+            || grep -Eq '<not (supported|counted)>' perf-out/perf-stat-hw.log; then
+            echo "::warning::Hardware counters incomplete. See perf-stat-hw.log and the Cachegrind estimates."
+          fi
+          grep -m30 -E "not supported|not counted|Performance counter stats|instructions|branch-misses" \
+            perf-out/perf-stat-hw.log > perf-out/perf-stat-hw-summary.txt || true
 
-      - name: "perf stat — software counters (VM-safe: page-faults, ctx-switches, migrations)"
-        continue-on-error: true
+      - name: perf stat — software counters
         run: |
-          [ "${PERF_OK:-0}" = 1 ] || { echo "::warning::perf counters unavailable (not installed or blocked) — step skipped"; exit 0; }
-          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
-          set -o pipefail
-          "${TS[@]}" "$PERFBIN" stat \
+          if ! taskset -c "$PERF_CPU" "$PERFBIN" stat --all-user \
             -e task-clock,page-faults,context-switches,cpu-migrations \
             -- ./build-rel/hft_rdtsc_bench 2>&1 | tee perf-out/perf-stat-sw.log \
-            || echo "::warning::software counters unavailable on this runner"
-
-      # ── perf record / report / annotate ───────────────────────────────
-      - name: perf record + report + annotate (hot-path attribution)
-        continue-on-error: true
-        run: |
-          [ "${PERF_OK:-0}" = 1 ] || { echo "::warning::perf counters unavailable (not installed or blocked) — step skipped"; exit 0; }
-          set -o pipefail
-          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
-          "${TS[@]}" "$PERFBIN" record -e cpu-clock -F 199 -g --call-graph fp \
-            -o perf-out/perf.data -- ./build-reldeb/hft_bench \
-            --benchmark_min_time="${PERF_MIN_TIME}" \
-            --benchmark_filter="${PERF_BENCH_FILTER}" \
-            > perf-out/perf-record.log 2>&1 || true
-          "$PERFBIN" report -i perf-out/perf.data --stdio 2>&1 | tee perf-out/perf_report.txt | head -40 || true
-          HOT="$(grep -m1 -oE "hft::[A-Za-z_:~]+" perf-out/perf_report.txt || true)"
-          if [ -n "$HOT" ]; then
-            echo "$HOT" | tee perf-out/hot_symbol.txt
-            "$PERFBIN" annotate --stdio -i perf-out/perf_data_annotation 2>/dev/null || true
-            "$PERFBIN" annotate --stdio -i perf-out/perf.data 2>&1 | head -80 | tee perf-out/perf_annotate.txt || true
-          else
-            echo "[note] no hft:: symbol in perf report — annotate skipped"
+            || grep -Eq '<not (supported|counted)>' perf-out/perf-stat-sw.log; then
+            echo "::warning::Software counters incomplete. See perf-stat-sw.log."
           fi
 
-      # ── FlameGraph ────────────────────────────────────────────────────
+      - name: perf record + report + annotate (hot-path attribution)
+        run: |
+          # The :u event modifier limits samples, but kernel stack collection
+          # must also be excluded explicitly at perf_event_paranoid=2.
+          if taskset -c "$PERF_CPU" "$PERFBIN" record -e cpu-clock:u -F 499 \
+            --user-callchains --call-graph fp \
+            -o perf-out/perf.data -- ./build-reldeb/hft_bench \
+            --benchmark_min_time="$PERF_MIN_TIME" --benchmark_filter="$PROFILE_FILTER" \
+            > perf-out/perf-record.log 2>&1 && [[ -s perf-out/perf.data ]]; then
+            "$PERFBIN" report -i perf-out/perf.data --stdio > perf-out/perf_report.txt 2>&1 \
+              || echo "::warning::perf report failed. See perf_report.txt."
+            head -40 perf-out/perf_report.txt
+            # Keep the first HFT symbol for the assembly inspection below.
+            grep -m1 -oE 'hft::[A-Za-z_:~]+' perf-out/perf_report.txt \
+              | head -1 > perf-out/hot_symbol.txt || true
+            "$PERFBIN" annotate --stdio -i perf-out/perf.data > perf-out/perf_annotate.txt 2>&1 \
+              || echo "::warning::perf annotate failed. See perf_annotate.txt."
+            head -80 perf-out/perf_annotate.txt
+          else
+            rm -f perf-out/perf.data
+            cat perf-out/perf-record.log
+            echo "::warning::No usable perf recording. FlameGraph will use gperftools."
+          fi
+
+      - name: Restore hosted runner perf policy
+        if: always() && steps.perf.outputs.restore != ''
+        env:
+          ORIGINAL: ${{ steps.perf.outputs.restore }}
+        run: sudo -n sysctl -qw "kernel.perf_event_paranoid=$ORIGINAL"
+
       - name: FlameGraph (CPU hotspot visualization)
+        # Keep Cachegrind and Callgrind independent of the profiling tools.
         continue-on-error: true
         run: |
-          [ -f perf-out/perf.data ] || { echo "::warning::no perf.data — FlameGraph skipped"; exit 0; }
-          if command -v flamegraph-stackcollapse-perf >/dev/null; then
+          if command -v flamegraph-stackcollapse-perf >/dev/null && command -v flamegraph-flamegraph >/dev/null; then
             COLLAPSE=(flamegraph-stackcollapse-perf); RENDER=(flamegraph-flamegraph)
           else
-            # Pinned commit (master @ 2024-10-20): these perl scripts are
-            # EXECUTED, so pin them like the action SHAs — bump deliberately.
-            # Full clone (no --depth 1): the pinned SHA must be reachable.
-            git clone --quiet https://github.com/brendangregg/FlameGraph /tmp/FG >/dev/null 2>&1 \
-              && git -C /tmp/FG checkout --quiet 41fee1f99f9276008b7cd112fca19dc3ea84ac32 \
-              || { echo "::warning::FlameGraph tools unavailable"; exit 0; }
-            COLLAPSE=(perl /tmp/FG/stackcollapse-perf.pl); RENDER=(perl /tmp/FG/flamegraph.pl)
+            # Pin both executable Perl scripts to the same upstream revision.
+            fg="$RUNNER_TEMP/FlameGraph"
+            git clone --quiet https://github.com/brendangregg/FlameGraph "$fg"
+            git -C "$fg" checkout --quiet 41fee1f99f9276008b7cd112fca19dc3ea84ac32
+            COLLAPSE=(perl "$fg/stackcollapse-perf.pl"); RENDER=(perl "$fg/flamegraph.pl")
           fi
-          set -o pipefail
-          "$PERFBIN" script -i perf-out/perf.data \
-            | "${COLLAPSE[@]}" \
-            | "${RENDER[@]}" --title "hft-matching-engine — CPU hotspots" \
-              --subtitle "$(git rev-parse --short HEAD 2>/dev/null || echo snapshot)" \
-              > perf-out/flamegraph.svg
-          ls -lh perf-out/flamegraph.svg | tee -a perf-out/perf-report.txt || true
-          echo "[OK] flamegraph.svg ready (uploaded with the bundle)"
+
+          folded=perf-out/stacks.folded
+          # Drop the event period so each stack counts as one sample.
+          if [[ -s perf-out/perf.data ]] && \
+             "$PERFBIN" script -F -period -i perf-out/perf.data | "${COLLAPSE[@]}" > "$folded" && \
+             grep -Eq ' [1-9][0-9]*$' "$folded"; then
+            source_name=perf
+          else
+            echo "::notice::Using gperftools CPU sampling because perf supplied no usable stacks."
+            sudo apt-get install -y -qq --no-install-recommends google-perftools libgoogle-perftools-dev
+            bench=./build-reldeb/hft_bench
+            taskset -c "$PERF_CPU" env LD_PRELOAD=libprofiler.so CPUPROFILE=perf-out/cpu.prof \
+              CPUPROFILE_FREQUENCY=499 "$bench" \
+              --benchmark_min_time="$PERF_MIN_TIME" --benchmark_filter="$PROFILE_FILTER" \
+              2>&1 | tee perf-out/gperftools.log
+            google-pprof --collapsed "$bench" perf-out/cpu.prof > "$folded"
+            source_name=gperftools
+          fi
+
+          samples=$(awk '{s += $NF} END {print s+0}' "$folded")
+          (( samples > 0 )) || { echo "::error::CPU profile contains no samples"; exit 1; }
+          "${RENDER[@]}" --title "HFT matching engine — OrderBook CPU hotspots" \
+            --subtitle "$(git rev-parse --short HEAD) / $source_name / $samples samples" \
+            < "$folded" > "$RUNNER_TEMP/flamegraph.svg"
+          grep -q '<svg ' "$RUNNER_TEMP/flamegraph.svg"
+          grep -q '</svg>' "$RUNNER_TEMP/flamegraph.svg"
+          mv "$RUNNER_TEMP/flamegraph.svg" perf-out/flamegraph.svg
+          echo "performance-bundle / perf-out/flamegraph.svg ($source_name, $samples samples)" \
+            | tee perf-out/perf-report.txt >> "$GITHUB_STEP_SUMMARY"
+          cat perf-out/perf-report.txt
 
       # ── Cachegrind: cache + branch simulation (VM-safe) ───────────────
       - name: Cachegrind (L1/L2/LLC + branch simulation)
