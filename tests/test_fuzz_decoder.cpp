@@ -91,11 +91,75 @@ TEST(FuzzDecoder, TrailingFragmentDiscarded) {
         DecodedCommand cmd;
         while (dec.next_command(cmd)) ++n;
         EXPECT_EQ(n, 2u) << "fragment size " << frag << " leaked into a command";
-        // The fragment must not move pos past the last complete record.
-        EXPECT_LE(dec.pos(), 32u + (frag >= 16 ? 16 : 0));
-        // A fragment of the NEXT record's first words (4..15 bytes) must
-        // also never produce a command (already covered: n stays 2).
+        // THE SPEC (the old decoder reported done()==false on a fragment):
+        // every trailing-fragment size 0..15 must leave the decoder DONE —
+        // it can never produce another command. decoded() counts the two
+        // successful commands exactly; pos() stays at the record boundary.
+        EXPECT_TRUE(dec.done()) << "fragment size " << frag << " left done()==false";
+        EXPECT_EQ(dec.decoded(), 2u) << "fragment size " << frag << " miscounted decoded()";
+        if (frag < 16) {
+            EXPECT_EQ(dec.pos(), 32u) << "fragment size " << frag << " advanced pos past the boundary";
+        }
+        // Repeated EOF calls stay false and keep state stable (the second
+        // call must not move pos or increment decoded).
+        EXPECT_FALSE(dec.next_command(cmd));
+        EXPECT_FALSE(dec.next_command(cmd));
+        EXPECT_EQ(dec.decoded(), 2u);
+        EXPECT_EQ(dec.pos(), 32u);
     }
+}
+
+// ── The driver's actual loop shape (tools/fuzz_driver.cpp): cap, mark_cap,
+// and the 513-complete-records / 512-executed-commands distinction. ───────
+TEST(FuzzDecoder, DriverLoopCapAndRecordExhaustion) {
+    auto bytes = make_input(513);  // 513 complete records = 8208 bytes
+    ASSERT_EQ(bytes.size(), 8208u);
+    ScriptDecoder dec(bytes.data(), bytes.size());
+    DecodedCommand cmd;
+    size_t executed = 0;
+    // EXACT driver loop from tools/fuzz_driver.cpp:
+    while (executed < 512 && dec.next_command(cmd)) {
+        ++executed;
+        if (executed == 512) dec.mark_cap();
+    }
+    EXPECT_EQ(executed, 512u);   // the cap stops execution at 512
+    EXPECT_TRUE(dec.at_cap());   // ... and the cap is observable
+    EXPECT_TRUE(dec.done());     // done() honors the cap (old: false)
+    EXPECT_EQ(dec.decoded(), 512u);  // ... and counts the 512 executed commands
+    // The 513th complete record is still IN the input: without the cap the
+    // decoder would yield it — the distinction between "513 complete
+    // records" and "512 executed commands" is exactly the cap.
+    EXPECT_EQ(command_count(bytes.size()), 513u);
+    // (A fresh uncapped decoder over the same bytes yields all 513.)
+    ScriptDecoder uncapped(bytes.data(), bytes.size());
+    size_t all = 0;
+    while (uncapped.next_command(cmd)) ++all;
+    EXPECT_EQ(all, 513u);
+    EXPECT_EQ(uncapped.decoded(), 513u);
+    EXPECT_TRUE(uncapped.done());  // input exhausted (no cap involved)
+    EXPECT_FALSE(uncapped.at_cap());
+}
+
+TEST(FuzzDecoder, ResetClearsCapAndCounter) {
+    auto bytes = make_input(600);  // more records than the 512 cap
+    ScriptDecoder dec(bytes.data(), bytes.size());
+    DecodedCommand cmd;
+    size_t n = 0;
+    while (n < 512 && dec.next_command(cmd)) {
+        ++n;
+        if (n == 512) dec.mark_cap();
+    }
+    ASSERT_TRUE(dec.at_cap());
+    ASSERT_EQ(dec.decoded(), 512u);
+    // reset() returns the decoder to a fresh pass (replay support): the
+    // cap flag, the counter AND the position all restart.
+    dec.reset();
+    EXPECT_FALSE(dec.at_cap());
+    EXPECT_EQ(dec.decoded(), 0u);
+    EXPECT_EQ(dec.pos(), 0u);
+    EXPECT_FALSE(dec.done());  // 600 records remain — not done
+    ASSERT_TRUE(dec.next_command(cmd));
+    EXPECT_EQ(dec.decoded(), 1u);
 }
 
 TEST(FuzzDecoder, EmptyInputYieldsNothing) {
@@ -103,6 +167,15 @@ TEST(FuzzDecoder, EmptyInputYieldsNothing) {
     DecodedCommand cmd;
     EXPECT_FALSE(dec.next_command(cmd));
     EXPECT_FALSE(dec.next_word(cmd.word0));
+    // Empty input is immediately exhausted — done() must be true (the old
+    // pos_+4>size_ definition happened to agree here, but the pinned
+    // contract belongs to this test now).
+    EXPECT_TRUE(dec.done());
+    EXPECT_EQ(dec.decoded(), 0u);
+    EXPECT_EQ(dec.pos(), 0u);
+    // Repeated EOF is stable:
+    EXPECT_FALSE(dec.next_command(cmd));
+    EXPECT_EQ(dec.decoded(), 0u);
 }
 
 // ── Big-endian word order and field mapping ──────────────────────────────

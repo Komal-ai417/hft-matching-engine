@@ -80,8 +80,9 @@ class ScriptDecoder {
         return true;
     }
 
-    /// Decode the next command. Returns false when a complete record is not
+        /// Decode the next command. Returns false when a complete record is not
     /// available (trailing fragment or end of input). `pos` is unchanged.
+    /// A true return counts the command in `decoded()` exactly once.
     [[nodiscard]] bool next_command(DecodedCommand& out) noexcept {
         const size_t start = pos_;
         if (!next_word(out.word0)) {
@@ -94,14 +95,21 @@ class ScriptDecoder {
             pos_ = start;
             return false;
         }
+        ++decoded_;  // one successful command, counted once
         return true;
     }
 
-    /// Commands decoded so far.
+    /// Commands decoded so far (incremented exactly once per successful
+    /// next_command; the counter used to exist but was never written).
     [[nodiscard]] size_t decoded() const noexcept { return decoded_; }
 
-    /// True once the decoder is exhausted or hit the cap.
-    [[nodiscard]] bool done() const noexcept { return at_cap_ || pos_ + 4 > size_; }
+    /// True once the decoder cannot produce another command: the input is
+    /// exhausted (including a trailing fragment too short to be one) or
+    /// the command cap was marked. The old definition
+    /// (`pos_ + 4 > size_`) reported done()==false forever on a trailing
+    /// fragment (pos stops at the last record boundary) and ignored the
+    /// cap entirely.
+    [[nodiscard]] bool done() const noexcept { return at_cap_ || pos_ + 16 > size_; }
 
     /// Reset for a fresh pass over the same input (replay support).
     void reset() noexcept {

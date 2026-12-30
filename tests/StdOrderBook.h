@@ -223,6 +223,34 @@ class StdOrderBook {
     [[nodiscard]] size_t side_map_size() const noexcept { return side_map_.size(); }  // leak sentinel
     [[nodiscard]] size_t price_level_count(Side side) const { return side == Side::Buy ? bids_.size() : asks_.size(); }
 
+    /// Resting total quantity at one price level (0 when empty/unknown) —
+    /// introspection parity with the engine's level_total_quantity, used
+    /// by the per-price differential comparisons.
+    [[nodiscard]] uint64_t level_total_quantity(Side side, Price price) const {
+        uint64_t total = 0;
+        if (side == Side::Buy) {
+            const auto it = bids_.find(price);
+            if (it != bids_.end())
+                for (const StdOrder& o : it->second) total += o.quantity;
+        } else {
+            const auto it = asks_.find(price);
+            if (it != asks_.end())
+                for (const StdOrder& o : it->second) total += o.quantity;
+        }
+        return total;
+    }
+
+    /// Resting order count at one price level (0 when empty/unknown) —
+    /// introspection parity with the engine's level_order_count.
+    [[nodiscard]] uint32_t level_order_count(Side side, Price price) const {
+        if (side == Side::Buy) {
+            const auto it = bids_.find(price);
+            return it != bids_.end() ? static_cast<uint32_t>(it->second.size()) : 0;
+        }
+        const auto it = asks_.find(price);
+        return it != asks_.end() ? static_cast<uint32_t>(it->second.size()) : 0;
+    }
+
     // Best-price parity with the engine: the same sentinel conventions
     // (best_bid 0 when the bid side is empty, best_ask max_price+1 when the
     // ask side is empty) so parity checks and the simulation's verification

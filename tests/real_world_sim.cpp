@@ -111,12 +111,19 @@ int main(int argc, char* argv[]) {
     // per-event book-state parity (best bid/ask, resting count, level counts).
     // Deterministic (same FastRNG stream), independent of throughput timing,
     // and exits NONZERO at the first mismatch with the offending command.
-    // Usage: hft_sim <events> verify            # parity check, exit 0 on success
-    //        hft_sim <events> verify selfcheck  # sabotage once; MUST exit 1
+    // Usage: hft_sim <events> verify               # parity check, exit 0 on success
+    //        hft_sim <events> verify selfcheck     # sabotage one trade; MUST exit 1
+    //        hft_sim <events> verify cancelcheck   # sabotage one cancel verdict; MUST exit 1
     // The selfcheck leg proves a deliberately mismatched expectation fails
     // the checker (a verification mode that cannot fail is worthless).
     const bool VERIFY_MODE = (argc > 2 && std::strcmp(argv[2], "verify") == 0);
     const bool SELFCHECK = (argc > 3 && std::strcmp(argv[3], "selfcheck") == 0);
+    // Negative control for the CANCEL parity path: sabotage the FIRST
+    // cancel's reference verdict (Accepted <-> CancelFailed). The checker
+    // must fail AT THAT EVENT with a cancel-specific diagnostic — proving
+    // the cancel result is really compared (the "lost cancel result"
+    // defect let a wrong cancel expectation pass 1,000 events).
+    const bool CANCELCHECK = (argc > 3 && std::strcmp(argv[3], "cancelcheck") == 0);
 
     std::cout << "========================================================\n";
     std::cout << "      HFT Matching Engine - Real World Simulation       \n";
@@ -217,9 +224,8 @@ int main(int argc, char* argv[]) {
             return 1;
         };
 
-        // SELFCHECK: sabotage exactly one event's reference result (the
-        // 500th event's trades get a wrong taker id). The parity checker
-        // must detect it at that event and exit nonzero.
+        // SELFCHECK: sabotage exactly one event's reference result. The
+        // parity checker must detect it at that event and exit nonzero.
         size_t sabotaged = 0;
         for (size_t i = 0; i < events.size(); ++i) {
             const Event& ev = events[i];
@@ -231,6 +237,25 @@ int main(int argc, char* argv[]) {
             if (ev.cancel_id != 0) {
                 er = engine->cancel_order(ev.cancel_id);
                 rr = reference->cancel_order(ev.cancel_id);
+                // CANCELCHECK negative control: flip the reference's cancel
+                // verdict for the FIRST cancel event. The immediate
+                // er/rr comparison below must catch it right here.
+                if (CANCELCHECK && sabotaged == 0) {
+                    sabotaged = i + 1;
+                    rr = (rr == RejectReason::Accepted) ? RejectReason::CancelFailed : RejectReason::Accepted;
+                }
+                // The cancel result must be checked IMMEDIATELY, before the
+                // subsequent add_order overwrites er/rr: a stale-cancel bug
+                // that both books report identically at the add would
+                // otherwise mask a diverging cancel verdict (the "lost
+                // cancel result" defect — the check used to live after the
+                // add and compared the ADD's result twice).
+                if (er != rr) return fail(i, "cancel result diverged");
+                // A stale cancel (MM quote whose victim was already filled)
+                // must be reported as CancelFailed by BOTH books — never
+                // silently accepted.
+                if (er != RejectReason::Accepted && er != RejectReason::CancelFailed)
+                    return fail(i, "cancel returned an unexpected reason");
             }
             if (ev.type == Event::MM_Quote || ev.type == Event::Retail_Limit) {
                 er = engine->add_order(ev.id, OrderType::Limit, ev.price, ev.qty, ev.side, ecb, &ef);

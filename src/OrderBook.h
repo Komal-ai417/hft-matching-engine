@@ -284,6 +284,17 @@ class OrderBook {
     HFT_ENGINE_INLINE void update_best_bid_after_remove(Price removed_price);
     HFT_ENGINE_INLINE void update_best_ask_after_remove(Price removed_price);
 
+    /// Journal a best-ask transition after a removal (cancel path). The
+    /// event is recorded ONCE per observable transition — including the
+    /// transition to the empty sentinel — and only when the best actually
+    /// moved. Compiled out in Release (HFT_JOURNAL is a no-op there).
+    /// (Fixes the "missing best-price journal entries" defect: cancel-
+    /// driven transitions used to journal nothing at all.)
+    HFT_ENGINE_INLINE void journal_best_ask_transition(Price previous_best);
+
+    /// Journal a best-bid transition after a removal (cancel path).
+    HFT_ENGINE_INLINE void journal_best_bid_transition(Price previous_best);
+
     /// Deterministic per-page read used when madvise/VirtualLock pre-touch
     /// fails — faults pages HERE, never mid-trade.
     static void touch_fallback(void* base, size_t bytes) noexcept;
@@ -502,6 +513,7 @@ HFT_ENGINE_INLINE void OrderBook::match_order_direct(
                 if (next_ask <= max_price_ && !asks_levels_ptr[next_bit_idx].is_empty()) {
                     best_ask_ = next_ask;
                     best_ask_idx_ = next_bit_idx;
+                    HFT_JOURNAL(BestAskChanged, 0, best_ask_, 0, Side::Sell);  // adjacent-hop transitions journal too
                 } else {
                     // Fast-forward best_ask_ using bitset
                     uint64_t word_idx = bit_idx / detail::kWordBits;
@@ -659,6 +671,7 @@ HFT_ENGINE_INLINE void OrderBook::match_order_direct(
                 if (best_bid_ > min_price_ && !bids_levels_ptr[bit_idx - 1].is_empty()) {
                     best_bid_--;
                     best_bid_idx_--;
+                    HFT_JOURNAL(BestBidChanged, 0, best_bid_, 0, Side::Buy);  // adjacent-hop transitions journal too
                 } else {
                     // Fast-forward best_bid_ using bitset (scan downwards)
                     uint64_t word_idx = bit_idx / detail::kWordBits;
@@ -707,6 +720,7 @@ HFT_ENGINE_INLINE void OrderBook::match_order_direct(
 HFT_ENGINE_INLINE void OrderBook::update_best_ask_after_remove(Price removed_price) {
     assert(has_asks_ && best_ask_ == removed_price &&
            "update_best_ask_after_remove must be called from the best ask level");
+    const Price previous_best = best_ask_;
     size_t bit_idx = removed_price - min_price_;
     uint64_t word_idx = bit_idx / detail::kWordBits;
     uint64_t mask = ~((1ULL << (bit_idx % detail::kWordBits)) - 1);
@@ -717,6 +731,7 @@ HFT_ENGINE_INLINE void OrderBook::update_best_ask_after_remove(Price removed_pri
         best_ask_idx_ = word_idx * detail::kWordBits + std::countr_zero(word);
         best_ask_ = static_cast<Price>(min_price_ + best_ask_idx_);
         has_asks_ = true;
+        journal_best_ask_transition(previous_best);
         return;
     }
 
@@ -732,6 +747,7 @@ HFT_ENGINE_INLINE void OrderBook::update_best_ask_after_remove(Price removed_pri
         best_ask_idx_ = next_word_idx * detail::kWordBits + std::countr_zero(asks_bitset_ptr[next_word_idx]);
         best_ask_ = static_cast<Price>(min_price_ + best_ask_idx_);
         has_asks_ = true;
+        journal_best_ask_transition(previous_best);
         return;
     }
 
@@ -741,17 +757,20 @@ HFT_ENGINE_INLINE void OrderBook::update_best_ask_after_remove(Price removed_pri
             best_ask_idx_ = next_word_idx * detail::kWordBits + std::countr_zero(asks_bitset_ptr[next_word_idx]);
             best_ask_ = static_cast<Price>(min_price_ + best_ask_idx_);
             has_asks_ = true;
+            journal_best_ask_transition(previous_best);
             return;
         }
     }
     has_asks_ = false;
     best_ask_ = max_price_ + 1;
     best_ask_idx_ = asks_levels_.size() - 1;  // valid index (never dereferenced)
+    journal_best_ask_transition(previous_best);
 }
 
 HFT_ENGINE_INLINE void OrderBook::update_best_bid_after_remove(Price removed_price) {
     assert(has_bids_ && best_bid_ == removed_price &&
            "update_best_bid_after_remove must be called from the best bid level");
+    const Price previous_best = best_bid_;
     size_t bit_idx = removed_price - min_price_;
     uint64_t word_idx = bit_idx / detail::kWordBits;
     uint64_t mask = (1ULL << (bit_idx % detail::kWordBits)) - 1;
@@ -765,6 +784,7 @@ HFT_ENGINE_INLINE void OrderBook::update_best_bid_after_remove(Price removed_pri
         // state assignment locally complete so a future refactor cannot break
         // the invariant silently.
         has_bids_ = true;
+        journal_best_bid_transition(previous_best);
         return;
     }
 
@@ -779,6 +799,7 @@ HFT_ENGINE_INLINE void OrderBook::update_best_bid_after_remove(Price removed_pri
             next_word_idx * detail::kWordBits + detail::kTopBitIndex - std::countl_zero(bids_bitset_ptr[next_word_idx]);
         best_bid_ = static_cast<Price>(min_price_ + best_bid_idx_);
         has_bids_ = true;
+        journal_best_bid_transition(previous_best);
         return;
     }
 
@@ -789,12 +810,35 @@ HFT_ENGINE_INLINE void OrderBook::update_best_bid_after_remove(Price removed_pri
                             std::countl_zero(bids_bitset_ptr[next_word_idx]);
             best_bid_ = static_cast<Price>(min_price_ + best_bid_idx_);
             has_bids_ = true;
+            journal_best_bid_transition(previous_best);
             return;
         }
     }
     has_bids_ = false;
     best_bid_ = 0;
     best_bid_idx_ = 0;  // valid index (never dereferenced)
+    journal_best_bid_transition(previous_best);
+}
+
+HFT_ENGINE_INLINE void OrderBook::journal_best_ask_transition(Price previous_best) {
+    // Record exactly one event per observable transition. An unchanged
+    // best (cannot happen through this path — the caller only invokes the
+    // updater when the best level emptied, so the best always moves) would
+    // be a no-op; the guard keeps the "no spurious events" contract
+    // explicit and future-proof. The side-empty transition always records:
+    // its sentinel (max+1) differs from any valid price.
+    if (!has_asks_ || best_ask_ != previous_best) {
+        HFT_JOURNAL(BestAskChanged, 0, best_ask_, 0, Side::Sell);
+    }
+}
+
+HFT_ENGINE_INLINE void OrderBook::journal_best_bid_transition(Price previous_best) {
+    // The bid-side sentinel (0) can EQUAL a real resting bid price (a
+    // valid zero bid), so the value comparison alone would swallow the
+    // transition-to-empty of a zero bid — check side presence too.
+    if (!has_bids_ || best_bid_ != previous_best) {
+        HFT_JOURNAL(BestBidChanged, 0, best_bid_, 0, Side::Buy);
+    }
 }
 
 [[nodiscard]] HFT_ENGINE_INLINE RejectReason OrderBook::cancel_order(OrderId id) {

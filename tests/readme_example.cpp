@@ -22,26 +22,33 @@ namespace {
 // Mirrors the README "API" section. The callback is noexcept.
 // (If you edit the README example, mirror the edit here.)
 void readme_example() {
-    OrderBook ob(1'000'000, 1'000'000, 0, 200'000);  // max ids, pool size, price range
+    // Same geometry as the README: max 1M ids, 1M resting orders, [0, 20000].
+    OrderBook ob(1'000'000, 1'000'000, 0, 20'000);
 
-    // A resting sell order. The callback fires per fill; must be noexcept.
+    // A resting limit buy (README submits a Buy at 10050 for 100).
     RejectReason r1 =
-        ob.add_order(1, OrderType::Limit, /*price=*/100'500, /*qty=*/10, Side::Sell, [](const Trade&) noexcept {});
+        ob.add_order(1, OrderType::Limit, /*price=*/10'050, /*qty=*/100, Side::Buy, [](const Trade&) noexcept {});
+    EXPECT_EQ(r1, RejectReason::Accepted);
 
-    // An aggressive buy that crosses it:
-    std::vector<Trade> fills;
-    RejectReason r2 =
-        ob.add_order(2, OrderType::Limit, 100'500, 10, Side::Buy, [&](const Trade& t) noexcept { fills.push_back(t); });
+    // An aggressive market order (README: market buy for 50 with filled_out).
+    // The opposite side is empty (only our bid rests), so the engine rejects
+    // with MarketOnEmptyBook — the documented IOC behaviour for market
+    // orders that cannot trade.
+    hft::Quantity filled = 0;
+    RejectReason r2 = ob.add_order(2, OrderType::Market, 0, 50, Side::Buy,
+                                   [](const Trade&) noexcept {}, &filled);
+    EXPECT_EQ(r2, RejectReason::MarketOnEmptyBook);
+    EXPECT_EQ(filled, 0u);
 
-    // Cancel via the order-type entry path:
-    RejectReason r3 = ob.add_order(3, OrderType::Cancel, 0, 0, Side::Buy, [](const Trade&) noexcept {});
+    // Cancel by id (README also notes the OrderType::Cancel entry path).
+    RejectReason r3 = ob.cancel_order(1);
+    EXPECT_EQ(r3, RejectReason::Accepted);
+    RejectReason r4 = ob.add_order(3, OrderType::Cancel, 0, 0, Side::Buy, [](const Trade&) noexcept {});
+    EXPECT_EQ(r4, RejectReason::CancelFailed);  // order 3 never rested
 
-    // Handle the results (add_order is [[nodiscard]]):
-    if (r1 == RejectReason::Accepted && r2 == RejectReason::Accepted && fills.size() == 1 &&
-        r3 == RejectReason::CancelFailed) {
-        // expected: the buy crossed the sell; order 3 never rested, so its
-        // cancel fails.
-    }
+    // The README's contract points, asserted: noexcept callbacks enforced
+    // by static_assert inside add_order; [[nodiscard]] results; filled_out
+    // always written on the accepted path.
 }
 }  // namespace
 

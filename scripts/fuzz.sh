@@ -42,6 +42,13 @@ fi
 # `seed | 1` state-mangling that collapsed even seeds onto odd ones is
 # gone — FuzzSeeding.AdjacentSeedsAreDistinct pins that).
 #
+# END-TO-END WIRING: the BASE now actually reaches the test binary via
+# HFT_FUZZ_SEED_BASE_ENV (runtime override, no rebuild). It used to be
+# echoed but never passed, so `seeds 2 1000` and `seeds 1 71` replayed
+# byte-identical default windows — the "repeated seed windows" defect.
+# FuzzSeeding.EnvBaseOverridesCompileTimeBase and the two probe tests pin
+# the wiring by comparing generated commands.
+#
 # Usage:  scripts/fuzz.sh seeds [count]           # count sweeps of the default window
 #         scripts/fuzz.sh seeds [count] [base]    # explicit reproducible base
 # The default window (base 1, count 4 per config, per-test strides) is the
@@ -54,18 +61,19 @@ if [ ! -x "$BUILD/hft_tests" ]; then
     cmake -S "$ROOT" -B "$BUILD" -DCMAKE_BUILD_TYPE=Audit > /dev/null
     cmake --build "$BUILD" --target hft_tests -j"$(nproc)" > /dev/null
 fi
-echo "[*] differential seed sweep: $COUNT iterations (window base $BASE)"
+echo "[*] differential seed sweep: $COUNT iterations (window base $BASE, wired via HFT_FUZZ_SEED_BASE_ENV)"
 for i in $(seq 1 "$COUNT"); do
-    if ! "$BUILD/hft_tests" --gtest_filter='DifferentialFuzz.*:FuzzSeeding.*' > /dev/null 2>&1; then
-        echo "[X] differential divergence on iteration $i (replay: HFT_FUZZ_SEED_BASE=$BASE)"
+    if ! HFT_FUZZ_SEED_BASE_ENV="$BASE" "$BUILD/hft_tests" --gtest_filter='DifferentialFuzz.*:FuzzSeeding.*' > /dev/null 2>&1; then
+        echo "[X] differential divergence on iteration $i (replay: HFT_FUZZ_SEED_BASE_ENV=$BASE ./build-audit/hft_tests --gtest_filter='DifferentialFuzz.*')"
         exit 1
     fi
-    echo "[OK] sweep iteration $i"
+    echo "[OK] sweep iteration $i (base $BASE)"
 done
 echo "ALL SWEEP ITERATIONS PASSED (base $BASE)"
 
-# An explicit reproducible range is available via CMake defines when a
-# divergence needs replaying in isolation:
+# An explicit reproducible range is available at runtime (no rebuild) via
+# the env override, or at compile time via CMake defines:
+#   HFT_FUZZ_SEED_BASE_ENV=<base> ./build-audit/hft_tests --gtest_filter='DifferentialFuzz.*'
 #   cmake -B build-replay -DCMAKE_BUILD_TYPE=Audit \
 #         -DHFT_FUZZ_SEED_BASE=<base> -DHFT_FUZZ_SEED_COUNT=<n>
 #   cmake --build build-replay --target hft_tests -j

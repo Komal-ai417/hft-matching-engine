@@ -255,6 +255,16 @@ void run_differential(uint64_t seed, Price min_p, Price max_p, uint32_t id_span,
 // Overridable sweep window: base/count arrive as whole numbers; the per-test
 // multipliers below keep each named configuration on its own stride so two
 // configurations never share a seed subsequence.
+//
+// RUNTIME OVERRIDE (end-to-end seed wiring): the compile-time defaults are
+// frozen for CI determinism, but scripts/fuzz.sh needs to point a sweep at
+// a different window without rebuilding. HFT_FUZZ_SEED_BASE_ENV=<n> (any
+// positive value) overrides the base for the CURRENT process run only.
+// This is what makes `scripts/fuzz.sh seeds 2 1000` actually explore seeds
+// derived from 1000 — the script used to print "window base 1000" while
+// the binary silently kept running the default base 1 window (the
+// "repeated seed windows" defect: two different invocations produced
+// byte-identical command streams).
 #ifndef HFT_FUZZ_SEED_BASE
 #define HFT_FUZZ_SEED_BASE 1
 #endif
@@ -262,13 +272,33 @@ void run_differential(uint64_t seed, Price min_p, Price max_p, uint32_t id_span,
 #define HFT_FUZZ_SEED_COUNT 4
 #endif
 
+namespace {
+/// Resolve the effective seed base: the HFT_FUZZ_SEED_BASE_ENV environment
+/// variable wins when set to a usable value (>= 1), else the compile-time
+/// base. Invalid values (0, garbage) fall back to the compile-time base
+/// AND record the fallback so the wiring test can see it.
+uint64_t effective_seed_base() {
+    const char* env = std::getenv("HFT_FUZZ_SEED_BASE_ENV");
+    if (env != nullptr) {
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(env, &end, 10);
+        if (end != env && *end == '\0' && v >= 1 && v <= 0xFFFF'FFFF'FFFF'FFFFull) {
+            return v;
+        }
+        std::fprintf(stderr, "FuzzSeeding: HFT_FUZZ_SEED_BASE_ENV='%s' is not a usable base; using default\n", env);
+    }
+    return HFT_FUZZ_SEED_BASE;
+}
+}  // namespace
+
 /// Sweep seeds [base, base+count) scaled by stride. Two runs of the same
 /// base reproduce identically; different bases generate distinct streams
 /// (verified by FuzzSeeding.* below).
 std::vector<uint64_t> sweep_seeds(uint64_t stride) {
     std::vector<uint64_t> out;
+    const uint64_t base = effective_seed_base();
     for (int k = 0; k < HFT_FUZZ_SEED_COUNT; ++k) {
-        uint64_t s = static_cast<uint64_t>(HFT_FUZZ_SEED_BASE + k) * stride;
+        uint64_t s = (base + static_cast<uint64_t>(k)) * stride;
         EXPECT_NE(s, 0u) << "seed stride " << stride << " produced 0 for index " << k;
         out.push_back(s);
     }
@@ -364,4 +394,76 @@ TEST(FuzzSeeding, SeedZeroAbortsAsHarnessBug) {
             (void)rng;
         },
         "seed 0 is not a usable state");
+}
+
+// ── End-to-end seed wiring (the "repeated seed windows" defect) ─────────
+// scripts/fuzz.sh used to accept a BASE argument, print it, and never pass
+// it to the binary — `fuzz.sh seeds 2 1000` and `fuzz.sh seeds 1 71` ran
+// byte-identical default windows. These tests pin the RUNTIME wiring by
+// COMPARING GENERATED COMMANDS (an RNG-state check alone cannot detect a
+// missing script-to-binary link).
+namespace {
+uint32_t rng_state_fingerprint(const FuzzRng& rng) { return static_cast<uint32_t>(rng.s ^ (rng.s >> 32)); }
+
+/// Replay `ops` operations with the same generator a sweep uses and
+/// capture a fingerprint of the RNG state after every op — the generated
+/// command stream in comparable form. Books are small so the probe is
+/// cheap; parity itself is already checked by run_differential.
+std::vector<uint32_t> probe_commands(int ops, uint64_t seed, Price min_p, Price max_p, uint32_t id_span) {
+    std::vector<uint32_t> fingerprints;
+    fingerprints.reserve(static_cast<size_t>(ops));
+    OrderBook engine(id_span + 8, 64, min_p, max_p);
+    StdOrderBook ref(id_span + 8, 64, min_p, max_p);
+    FuzzRng rng(seed);
+    TradeLog et, rt;
+    size_t ca = 0, ch = 0;
+    for (int op = 0; op < ops; ++op) {
+        (void)run_op(engine, ref, rng, min_p, max_p, id_span, 15, et, rt, ca, ch);
+        fingerprints.push_back(rng_state_fingerprint(rng));
+    }
+    return fingerprints;
+}
+}  // namespace
+
+TEST(FuzzSeeding, SameSeedReproducesIdenticalCommands) {
+    // Two probe runs under the SAME seed must generate identical command
+    // streams (the replayability half of the wiring contract).
+    const auto a = probe_commands(200, 1000 * 7919, 0, 2000, 500);
+    const auto b = probe_commands(200, 1000 * 7919, 0, 2000, 500);
+    ASSERT_EQ(a.size(), 200u);
+    EXPECT_EQ(a, b) << "same seed reproduced different command streams";
+}
+
+TEST(FuzzSeeding, DifferentSeedsDifferInCommands) {
+    // Successive windows (base 71 vs base 1000) must explore DIFFERENT
+    // command streams — the defect made them identical because the base
+    // never reached the generator.
+    const auto a = probe_commands(200, 71 * 7919, 0, 2000, 500);
+    const auto b = probe_commands(200, 1000 * 7919, 0, 2000, 500);
+    EXPECT_NE(a, b) << "different seed bases produced identical command windows (unwired seed)";
+}
+
+TEST(FuzzSeeding, EnvBaseOverridesCompileTimeBase) {
+    // The env var must actually CHANGE the swept seeds (the wiring itself).
+    ::setenv("HFT_FUZZ_SEED_BASE_ENV", "12345", 1);
+    const auto with_env = sweep_seeds(7919);
+    ::unsetenv("HFT_FUZZ_SEED_BASE_ENV");
+    const auto without_env = sweep_seeds(7919);
+    ASSERT_EQ(with_env.size(), without_env.size());
+    for (size_t i = 0; i < with_env.size(); ++i) {
+        EXPECT_EQ(with_env[i], (12345ull + i) * 7919ull) << "env base did not reach sweep_seeds";
+        EXPECT_NE(with_env[i], without_env[i]) << "env override is a no-op";
+    }
+}
+
+TEST(FuzzSeeding, InvalidEnvBaseFallsBackWithDiagnostic) {
+    // 0 and garbage fall back to the compile-time base (never abort).
+    ::setenv("HFT_FUZZ_SEED_BASE_ENV", "0", 1);
+    const auto zero = sweep_seeds(7919);
+    ::setenv("HFT_FUZZ_SEED_BASE_ENV", "not-a-number", 1);
+    const auto garbage = sweep_seeds(7919);
+    ::unsetenv("HFT_FUZZ_SEED_BASE_ENV");
+    const auto fallback = sweep_seeds(7919);
+    EXPECT_EQ(zero, fallback) << "base 0 must fall back to the compile-time base";
+    EXPECT_EQ(garbage, fallback) << "garbage base must fall back to the compile-time base";
 }

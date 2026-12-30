@@ -208,10 +208,11 @@ add_executable(hft_tests
     tests/test_matching_contract.cpp
     tests/test_zero_allocation.cpp
     tests/test_edge_cases.cpp
+    tests/test_lobster_feed.cpp
     tests/readme_example.cpp
     src/OrderBook.cpp
 )
-target_include_directories(hft_tests PRIVATE tests) # StdOrderBook.h
+target_include_directories(hft_tests PRIVATE tests tools) # StdOrderBook.h, LobsterFeed.h
 target_link_libraries(hft_tests GTest::gtest_main)
 add_test(NAME hft_tests COMMAND hft_tests)
 
@@ -223,6 +224,28 @@ add_executable(hft_rdtsc_bench tools/rdtsc_bench.cpp src/OrderBook.cpp)
 add_executable(hft_sim tests/real_world_sim.cpp src/OrderBook.cpp)
 target_include_directories(hft_sim PRIVATE tests)
 # 200k events by default in CTest smoke; pass HFT_SIM_EVENTS to override.
+
+# Historical LOBSTER replay/validation tool (offline; sample data is NOT
+# shipped — see data/README.md). Three checks: ledger reconstruction
+# against paired snapshots, engine-vs-reference differential matching on
+# translated events, and hand-computed controlled fixtures. The fixture
+# check runs in normal CI; the data checks are opt-in (need local data).
+add_executable(hft_replay tools/hft_replay.cpp src/OrderBook.cpp)
+target_include_directories(hft_replay PRIVATE tests)
+add_test(NAME hft_replay_fixtures COMMAND hft_replay fixtures)
+
+# Memory-capacity calculator (uses THIS build's sizeof/alignof; --verify
+# compares the estimate against measured post-touch RSS).
+add_executable(hft_capacity tools/hft_capacity.cpp src/OrderBook.cpp)
+
+# Long-running stress/soak (default 200M commands; periodic invariants,
+# occupancy, RSS and throughput reporting).
+add_executable(hft_soak tools/hft_soak.cpp src/OrderBook.cpp)
+
+# Untimed benchmark-input verification (invalidates misleading runs:
+# rejections counted as sweeps, zero-trade sweeps, wrong denominators).
+add_executable(hft_bench_verify tools/hft_bench_verify.cpp src/OrderBook.cpp)
+add_test(NAME hft_bench_verify COMMAND hft_bench_verify all)
 
 # Benchmarks: Release-like flavors only.
 if(HFT_NEED_BENCHMARK)

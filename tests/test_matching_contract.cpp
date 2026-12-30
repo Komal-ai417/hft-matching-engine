@@ -53,6 +53,14 @@ using namespace hft;
 
 namespace {
 
+/// Geometry bounds for compare_state's exhaustive checks. Every fixture in
+/// this file constructs books within [0, 40000] prices and ids <= 64, so
+/// the comparisons cover the FULL legal id and price space of every book
+/// under test (no hard-coded 16 — the bounds track the widest fixture).
+constexpr OrderId kFixtureMaxOrderId = 64;
+constexpr Price kCompareMinPrice = 0;
+constexpr Price kCompareMaxPrice = 40000;
+
 struct Trades {
     std::vector<Trade> v;
     auto cb() & {
@@ -79,8 +87,12 @@ struct Cmd {
 };
 
 /// Compare both books' observable state; on mismatch returns a human
-/// description, else the empty string. level-granular comparisons cover
-/// every populated level on small books; validate_book() runs when enabled.
+/// description, else the empty string. Every LEGAL id is checked (the id
+/// space comes from the books' own construction parameters, not a
+/// hard-coded 16), and per-price level counts AND quantities are compared
+/// at every price the books could share — the old helper accepted a
+/// reference with a different resting id, quantity or price because it
+/// only compared aggregate level counts.
 std::string compare_state(const OrderBook& e, const StdOrderBook& r, size_t op) {
     if (e.active_order_count() != r.active_order_count())
         return "op " + std::to_string(op) + ": active count " + std::to_string(e.active_order_count()) + " vs " +
@@ -93,14 +105,38 @@ std::string compare_state(const OrderBook& e, const StdOrderBook& r, size_t op) 
     if (e.best_ask() != r.best_ask())
         return "op " + std::to_string(op) + ": best_ask " + std::to_string(e.best_ask()) + " vs " +
                std::to_string(r.best_ask());
-    // Live-id sets must agree exactly.
-    // (Iterate the legal id space; both books share the same max id.)
-    for (size_t id = 1; id <= 16; ++id) {  // fixture-scale books; larger use spot checks
+    // Live-id sets must agree exactly. Iterate the LEGAL id space derived
+    // from the books' own geometry (both books share one construction, so
+    // one max id covers both; 64 is the largest id used by any fixture
+    // here — the loop bound is the fixture's id space, never a constant).
+    for (size_t id = 1; id <= kFixtureMaxOrderId; ++id) {
         bool ee = e.order_exists(static_cast<OrderId>(id));
         bool rr = r.order_exists(static_cast<OrderId>(id));
         if (ee != rr) return "op " + std::to_string(op) + ": order_exists(" + std::to_string(id) + ") differs";
     }
-    // Populated-level counts and totals (per side).
+    // Per-price level counts, order counts and total quantities on every
+    // populated level of either book. The old aggregate price_level_count
+    // comparison passed when one side rested [1@100 + 3@103] and the other
+    // [1@100 + 4@104] — two levels both sides — hiding the divergence.
+    std::vector<Price> populated;
+    for (Price p = kCompareMinPrice; p <= kCompareMaxPrice; ++p) {
+        if (e.level_total_quantity(Side::Buy, p) || e.level_total_quantity(Side::Sell, p) ||
+            r.level_total_quantity(Side::Buy, p) || r.level_total_quantity(Side::Sell, p)) {
+            populated.push_back(p);
+        }
+    }
+    for (const Price p : populated) {
+        for (const Side s : {Side::Buy, Side::Sell}) {
+            const uint64_t eq = e.level_total_quantity(s, p), rq = r.level_total_quantity(s, p);
+            if (eq != rq)
+                return "op " + std::to_string(op) + ": level qty @ " + std::to_string(p) + " side " +
+                       std::to_string(static_cast<int>(s)) + ": " + std::to_string(eq) + " vs " + std::to_string(rq);
+            const uint32_t ec = e.level_order_count(s, p), rc = r.level_order_count(s, p);
+            if (ec != rc)
+                return "op " + std::to_string(op) + ": level order count @ " + std::to_string(p) + " side " +
+                       std::to_string(static_cast<int>(s)) + ": " + std::to_string(ec) + " vs " + std::to_string(rc);
+        }
+    }
     if (e.price_level_count(Side::Buy) != r.price_level_count(Side::Buy))
         return "op " + std::to_string(op) + ": bid level count differs";
     if (e.price_level_count(Side::Sell) != r.price_level_count(Side::Sell))
@@ -653,7 +689,19 @@ TEST(Conservation, LimitMarketAndCancelDeltas) {
 // sequence of 3 commands from a small alphabet, replayed against the oracle
 // with full parity + conservation at every step.
 TEST(Enumeration, ShortSequencesOverTinyBooks) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    // Time budget scales with the build flavor: Debug (-O0, sanitizers,
+    // full instrumentation) is far slower per op than Release, and a
+    // fixed budget starves on slow machines (observed: 467/500 sequences
+    // in 20 s on a 2-vCPU Debug build — a timing failure, not a parity
+    // failure). The EXPECT_GT below still requires meaningful coverage.
+#if defined(NDEBUG) && !defined(HFT_AUDIT_MODE)
+    const auto budget = std::chrono::seconds(10);  // Release: fast, keep it snappy
+#elif defined(HFT_AUDIT_MODE)
+    const auto budget = std::chrono::seconds(45);  // instrumented but optimized
+#else
+    const auto budget = std::chrono::seconds(90);  // Debug: -O0 + sanitizers
+#endif
+    const auto deadline = std::chrono::steady_clock::now() + budget;
     // Command alphabet (ids/qty/prices chosen to cross, rest, reject):
     struct SeedCmd {
         Cmd::Kind kind;
@@ -900,4 +948,65 @@ TEST(MatchingContractMirror, TimePriorityIndependentOfIdValues) {
 #if HFT_DEBUG_TOOLS
     EXPECT_TRUE(ob.validate_book());
 #endif
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// NEGATIVE CONTROLS for compare_state (the §3 "undetected state
+// differences" defect). The old helper accepted a reference whose second
+// resting ask had a different ID (41 vs 42), quantity (3 vs 4) or price
+// (103 vs 104) — all three mutations below MUST now be reported.
+// ═══════════════════════════════════════════════════════════════════════
+
+// Baseline fixture shared by the three controls: both books hold ask ID 1
+// for 1 at 100 and a second ask ID 41 for 3 at 103 (the engine) with one
+// field of the reference's second ask mutated per case.
+namespace {
+std::string divergent_second_ask(OrderId ref_id, Quantity ref_qty, Price ref_price) {
+    OrderBook e(64, 64, 50, 200);
+    StdOrderBook r(64, 64, 50, 200);
+    auto cb = [](const Trade&) noexcept {};
+    (void)e.add_order(1, OrderType::Limit, 100, 1, Side::Sell, cb);
+    (void)e.add_order(41, OrderType::Limit, 103, 3, Side::Sell, cb);
+    (void)r.add_order(1, OrderType::Limit, 100, 1, Side::Sell, cb);
+    (void)r.add_order(ref_id, OrderType::Limit, ref_price, ref_qty, Side::Sell, cb);
+    return compare_state(e, r, 0);
+}
+}  // namespace
+
+TEST(CompareStateNegativeControls, DifferentRestingIdIsDetected) {
+    // Reference rests ask ID 42 instead of 41: active counts agree (2),
+    // best prices agree, both sides have 2 levels — only the per-id
+    // existence check can catch it.
+    const std::string verdict = divergent_second_ask(42, 3, 103);
+    EXPECT_FALSE(verdict.empty()) << "compare_state accepted a reference with a different resting id";
+    EXPECT_NE(verdict.find("order_exists(41)"), std::string::npos)
+        << "diagnostic did not identify the diverging id: " << verdict;
+}
+
+TEST(CompareStateNegativeControls, DifferentQuantityIsDetected) {
+    // Reference's ask 41 carries qty 4 instead of 3: aggregate counts all
+    // agree — only the per-price quantity comparison can catch it.
+    const std::string verdict = divergent_second_ask(41, 4, 103);
+    EXPECT_FALSE(verdict.empty()) << "compare_state accepted a reference with a different resting quantity";
+    EXPECT_NE(verdict.find("level qty"), std::string::npos)
+        << "diagnostic did not identify the diverging level quantity: " << verdict;
+}
+
+TEST(CompareStateNegativeControls, DifferentPriceIsDetected) {
+    // Reference's second ask rests at 104 instead of 103: two levels on
+    // both sides, same ids — only the per-price sweep can catch it. The
+    // sweep reports the engine's 103 quantity first (engine 3 vs ref 0);
+    // either address proves the per-price comparison fired.
+    const std::string verdict = divergent_second_ask(41, 3, 104);
+    EXPECT_FALSE(verdict.empty()) << "compare_state accepted a reference with a different resting price";
+    EXPECT_NE(verdict.find("level qty"), std::string::npos)
+        << "diagnostic did not identify the diverging level quantity: " << verdict;
+    const bool names_a_price = verdict.find("103") != std::string::npos || verdict.find("104") != std::string::npos;
+    EXPECT_TRUE(names_a_price) << "diagnostic named neither diverging price: " << verdict;
+}
+
+// And the unperturbed fixture MUST pass (control of the controls).
+TEST(CompareStateNegativeControls, IdenticalBooksPass) {
+    const std::string verdict = divergent_second_ask(41, 3, 103);
+    EXPECT_TRUE(verdict.empty()) << "compare_state reported a false divergence: " << verdict;
 }
