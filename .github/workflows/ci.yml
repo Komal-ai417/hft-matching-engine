@@ -748,7 +748,7 @@ jobs:
   #     -> Cachegrind + Callgrind (VM-safe: simulation, no PMU needed)
   #     -> assembly inspection + vectorization report
   #     -> allocation-path proof (no malloc on the hot path)
-  #     -> benchmark regression vs cached baseline (95% CI)
+  #     -> same-runner PR comparison or compatible main baseline
   # The comparative tuning legs (compiler / -O / LTO / PGO / -march=native)
   # moved to the NON-BLOCKING `performance-lab` job — this job stays lean
   # enough to sit comfortably inside its timeout on a 2-core runner.
@@ -767,18 +767,16 @@ jobs:
         # actions/checkout v4.2.2
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      - name: Restore performance baseline
-        # actions/cache v4.2.3 — baseline from the default branch, used by
-        # the regression step at the end of this job. Skipped when a manual
-        # run asks for a fresh baseline (perf_refresh_baseline input) —
-        # the run then records a new one (saved on main only, below).
-        if: inputs.perf_refresh_baseline != true
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+      - name: Check out the PR base for a same-runner comparison
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          path: .perf-baseline
-          key: perf-baseline-${{ github.run_id }}
-          restore-keys: |
-            perf-baseline-
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: perf-base
+          persist-credentials: false
+
+      - name: Test the performance report
+        run: python3 -B scripts/test_perf_report.py
 
       - name: Install performance tools (shared apt composite)
         # .github/actions/setup-apt — drops the unsigned Microsoft apt
@@ -809,26 +807,45 @@ jobs:
             -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build-rel/_deps/googlebenchmark-src"
           cmake --build build-reldeb --target hft_bench hft_rdtsc_bench hft_engine -j"$(nproc)"
 
-      # ── Google Benchmark: throughput/ns-op, 5 reps, aggregates ────────
-      - name: Warm-up + Google Benchmark suite (5 repetitions)
+      - name: Build the base engine with the same benchmark drivers
+        if: github.event_name == 'pull_request'
         run: |
-          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
-          # Warm-up pass (populates icache/dcache; discarded) — per spec.
-          "${TS[@]}" ./build-rel/hft_bench --benchmark_filter='BM_Churn' \
-            --benchmark_min_time=0.02s >/dev/null 2>&1 || true
-          set -o pipefail
-          "${TS[@]}" ./build-rel/hft_bench \
-            --benchmark_repetitions=5 \
-            --benchmark_report_aggregates_only=true \
-            --benchmark_min_time=0.1s \
-            --benchmark_out=perf-out/bench.json \
-            --benchmark_out_format=json 2>&1 | tee perf-out/bench.log
+          # A change to the workload must apply to both engines. Keep each
+          # revision's own src/, reference book and build configuration.
+          cp tests/benchmark_ob.cpp perf-base/tests/
+          cp tools/rdtsc_bench.cpp perf-base/tools/
+          cmake -S perf-base -B build-base -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-13 \
+            -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build-rel/_deps/googletest-src" \
+            -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build-rel/_deps/googlebenchmark-src"
+          cmake --build build-base --target hft_bench hft_rdtsc_bench -j"$(nproc)"
 
-      # ── Custom latency harness: cycle-level p50..p99.9/max + CPI ──────
-      - name: RDTSC latency harness (hot-cache, per-op cycle percentiles)
+      - name: Measure both workloads on one CPU (five repetitions)
+        id: measure
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          TS=(taskset -c 2); [ "$(nproc)" -lt 3 ] && TS=(taskset -c 0)
-          "${TS[@]}" ./build-rel/hft_rdtsc_bench 2>&1 | tee perf-out/rdtsc.txt
+          set -eo pipefail
+          cpu=2
+          if (( $(nproc) < 3 )); then cpu=0; fi
+          measure_performance() {
+            local build="$1" out="$2" revision="$3"
+            mkdir -p "$out"
+            echo "$revision" > "$out/revision.txt"
+            python3 scripts/perf_report.py identity "$build" | tee "$out/identity.json"
+            taskset -c "$cpu" "$build/hft_bench" --benchmark_filter=BM_Churn --benchmark_min_time=0.02s
+            taskset -c "$cpu" "$build/hft_bench" --benchmark_repetitions=5 \
+              --benchmark_report_aggregates_only=true --benchmark_min_time=0.1s \
+              --benchmark_out="$out/bench.json" --benchmark_out_format=json 2>&1 | tee "$out/bench.log"
+            : > "$out/rdtsc.txt"
+            for repeat in {1..5}; do
+              taskset -c "$cpu" "$build/hft_rdtsc_bench" 2>&1 | tee -a "$out/rdtsc.txt"
+            done
+          }
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            measure_performance build-base .perf-baseline "$BASE_SHA"
+          fi
+          measure_performance build-rel perf-out "$GITHUB_SHA"
+          echo "key=$(sha256sum perf-out/identity.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       # ── Cold vs hot cache ─────────────────────────────────────────────
       - name: Cold-cache vs hot-cache (drop_caches, best-effort)
@@ -1089,110 +1106,32 @@ jobs:
       # -march=native / binary size — moved to the NON-BLOCKING
       # `performance-lab` job; this gating job stays measurement-only.)
 
+      - name: Restore a compatible baseline (non-PR runs)
+        if: github.event_name != 'pull_request' && inputs.perf_refresh_baseline != true
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: .perf-baseline
+          key: perf-v2-${{ steps.measure.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            perf-v2-${{ steps.measure.outputs.key }}-
 
-      # ── Benchmark regression vs baseline (95% CI, warnings not errors) ─
-      # VM noise makes hard gates dishonest: regressions raise ::warning::
-      # annotations and land in perf-report.md; they never fail the job.
-      - name: Benchmark regression vs baseline (95% CI)
+      - name: Compare performance and preserve the inputs
         run: |
-          python3 - <<'PY' 2>&1 | tee perf-out/perf-report.md
-          import json, math, os, re, sys
+          if [[ -d .perf-baseline ]]; then mv .perf-baseline perf-out/base; fi
+          python3 scripts/perf_report.py compare perf-out/base perf-out | tee perf-out/perf-report.md
 
-          RDTSC = re.compile(r"^(?P<name>.+?)\s+n=\s*\d+\s+p50=\s*(?P<p50>[\d.]+)\s+p90=\s*(?P<p90>[\d.]+)\s+p99=\s*(?P<p99>[\d.]+)\s+p99\.9=\s*(?P<p999>[\d.]+)\s+max=\s*(?P<max>[\d.]+)")
-          MULT = {"ns": 1.0, "us": 1e3, "ms": 1e6, "s": 1e9}
-
-          def load_bench(path):
-              out = {}
-              if not os.path.exists(path):
-                  return out
-              try:
-                  entries = json.load(open(path))["benchmarks"]
-              except Exception:
-                  return out
-              for e in entries:
-                  if e.get("run_type") != "aggregate":
-                      continue
-                  key = e["name"].split("/")[0]
-                  unit = MULT.get(e.get("time_unit", "ns"), 1.0)
-                  out.setdefault(key, {})[e.get("aggregate_name", "?")] = \
-                      e.get("real_time", 0.0) * unit
-              return out
-
-          def load_rdtsc(path):
-              out = {}
-              if not os.path.exists(path):
-                  return out
-              for line in open(path, errors="replace"):
-                  m = RDTSC.match(line.strip())
-                  if m:
-                      out[m.group("name")] = {k: float(m.group(k)) for k in ("p50", "p99", "p999", "max")}
-              return out
-
-          cur_b, base_b = load_bench("perf-out/bench.json"), load_bench(".perf-baseline/bench.json")
-          cur_r, base_r = load_rdtsc("perf-out/rdtsc.txt"), load_rdtsc(".perf-baseline/rdtsc.txt")
-
-          print("# Performance report — benchmark regression vs baseline")
-          print()
-          if not base_b and not base_r:
-              print("No baseline yet — this run records one (default branch only).")
-              sys.exit(0)
-
-          flagged = 0
-          print("## Google Benchmark (mean ns/op, 95% CI = 1.96*std/sqrt(5))")
-          print(f"{'benchmark':<44}{'baseline':>12}{'current':>12}{'delta%':>9}")
-          for k in sorted(set(cur_b) & set(base_b)):
-              b, c = base_b.get(k, {}), cur_b.get(k, {})
-              bm, cm = b.get("mean"), c.get("mean")
-              if bm is None or cm is None or bm <= 0:
-                  continue
-              delta = (cm - bm) / bm * 100.0
-              std = c.get("stddev", 0.0)
-              ci = 1.96 * std / math.sqrt(5) if std else 0.0
-              print(f"{k:<44}{bm:>12.1f}{cm:>12.1f}{delta:>+8.1f}%   ±{ci:.1f}")
-              if delta > 15.0:
-                  print(f"::warning::benchmark regression: {k} mean {delta:+.1f}% (> +15%)")
-                  flagged += 1
-
-          print()
-          print("## RDTSC latency harness (CPU cycles: p50 / p99.9 / max)")
-          print(f"{'scenario':<48}{'metric':>7}{'baseline':>12}{'current':>12}{'delta%':>9}")
-          for k in sorted(set(cur_r) & set(base_r)):
-              b, c = base_r[k], cur_r[k]
-              for metric, thr in (("p50", 15.0), ("p999", 25.0), ("max", 40.0)):
-                  bv, cv = b.get(metric), c.get(metric)
-                  if bv is None or cv is None or bv <= 0:
-                      continue
-                  delta = (cv - bv) / bv * 100.0
-                  print(f"{k:<48}{metric:>7}{bv:>12.1f}{cv:>12.1f}{delta:>+8.1f}%")
-                  if delta > thr:
-                      print(f"::warning::latency regression: {k} {metric} {delta:+.1f}% (> +{thr:.0f}%)")
-                      flagged += 1
-
-          print()
-          print(f"{flagged} regression(s) flagged. Warnings only — hosted-VM noise makes hard gates dishonest.")
-          PY
-
-      # ── Record baseline on the default branch, then save the cache ────
       - name: Record baseline (main only)
         if: github.ref == 'refs/heads/main'
         run: |
           mkdir -p .perf-baseline
-          cp perf-out/bench.json perf-out/rdtsc.txt .perf-baseline/
-          echo "[OK] baseline updated on the default branch"
+          cp perf-out/{bench.json,rdtsc.txt,identity.json,revision.txt} .perf-baseline/
 
       - name: Save baseline cache (main only)
         if: github.ref == 'refs/heads/main'
-        # actions/cache/save v4.2.3 — the /save SUBACTION of the
-        # actions/cache repo (subaction syntax is "owner/repo/subdir@ref";
-        # same commit as actions/cache v4.2.3 — the save/ directory exists
-        # at that SHA). Split restore/save is the documented pattern for
-        # "restore early with restore-keys, save conditionally at the
-        # end": the combined action would save on every successful run,
-        # not just main.
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: .perf-baseline
-          key: perf-baseline-${{ github.run_id }}
+          key: perf-v2-${{ steps.measure.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload performance bundle
         if: always()
