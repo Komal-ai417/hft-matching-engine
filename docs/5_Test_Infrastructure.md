@@ -152,13 +152,77 @@ concurrency cancellation of superseded runs.
 | `sanitizers` | Build A: Debug + ASan + UBSan, leak check at exit; Build B: standalone LSan. No ASan suppression is set anywhere — the engine is exception-free, so the libc++ exception-string path that originally tripped the `alloc_dealloc_mismatch` check is never reached; the job's `ASAN_OPTIONS`/`UBSAN_OPTIONS` only *raise* strictness (`halt_on_error`, `strict_string_checks`, ...). |
 | `audit-mode` | The Audit flavor under gcc, run once (the clang × Audit cell lives in the matrix above): full suite + engine smoke under the complete instrumentation gear at `-O2`. |
 || `valgrind` | Valgrind Memcheck (no compiler runtime involved) over the RelWithDebInfo test suite + engine, plus the 4-path engine smoke matrix (default / nolock / madvise-only / sandbox sim) and the 200k-event simulation. |
-| `performance` | Google Benchmark (5 repetitions) + the RDTSC harness, cold- vs hot-cache, `perf stat/record/annotate`, FlameGraph, Cachegrind, Callgrind, assembly/vectorization inspection, an allocation-path proof (`LD_PRELOAD` malloc counter), and a benchmark regression check against a cached baseline (95% CI; baselines are recorded on `main` only). `perf` availability is probed first: on runners where `perf_event_paranoid` blocks counters, the perf-dependent steps degrade to logged warnings instead of failing the job. |
+| `performance` | Google Benchmark (5 repetitions) + the RDTSC harness, cold- vs hot-cache, `perf stat/record/annotate`, FlameGraph, Cachegrind, Callgrind, assembly/vectorization inspection, an allocation-path proof (`LD_PRELOAD` malloc counter), and a same-runner PR comparison or a compatible cached baseline from `main`. See the CPU flame graph instructions below. |
 | `performance-lab` | Non-blocking deep-comparison lab (`continue-on-error`, gated by the `deep_perf` dispatch input): compiler / `-O` level / LTO on-off / `-march` / PGO / binary-size A/B legs. A red or timed-out lab never fails the pipeline. |
 
 The pipeline triggers on push/PR to `main`, on a nightly schedule (02:30
 UTC — deep-fuzz budget + performance trending), and via `workflow_dispatch`
 with tunables (fuzz seconds, sweep iterations, `deep_perf`, baseline
 refresh, CodeQL suite).
+
+### Reading the performance comparison
+
+On a pull request the performance job builds the base SHA and the proposed
+merge on the same runner. Both engines use the proposed benchmark drivers,
+the same dependencies, the same CPU affinity and identical warm-up settings.
+This lets a benchmark fix take effect on both sides of the comparison.
+
+Other runs look up a baseline by CPU model, architecture, compiler version,
+build flags and benchmark source hashes. Only `main` saves results. A cache
+miss, an older cache without metadata or an incompatible workload produces
+an explicit skip. The manual `perf_refresh_baseline` option bypasses restore.
+
+* `BM_Churn` inserts 10,000 passive sells per timed batch. All must rest
+  above the seeded bids. The harness pauses timing, cancels each order
+  and checks that the ID is free to reuse. Startup verification exercises
+  50,000 inserts on each implementation, past the previous 40,000-ID wrap.
+  Historical churn means included duplicate rejections and are incompatible.
+* Each Google Benchmark argument combination has its own mean and standard
+  deviation. The approximate 95% interval describes the current mean over
+  five repetitions. A mean increase over 15% produces an advisory warning.
+* The latency harness runs five times. CI compares the medians of the five
+  p50, p99 and p99.9 observations in TSC ticks. Warnings apply to p50 above
+  +15% and p99.9 above +25%. The worst maximum is informational.
+
+Run the comparison tests and a million accepted inserts per implementation
+from a Release build with these commands.
+
+```bash
+python3 -B scripts/test_perf_report.py
+./build-rel/hft_bench --benchmark_filter=BM_Churn --benchmark_min_time=1000000x
+```
+
+To reproduce a report, extract the `performance-bundle` artifact in the
+repository root and run the following command. The artifact includes the
+comparison inputs under `perf-out/base/` when a baseline was available.
+
+```bash
+python3 scripts/perf_report.py compare perf-out/base perf-out
+```
+
+### CPU flame graph
+
+Download `performance-bundle` from the Actions run and open
+`perf-out/flamegraph.svg` in a browser. Its subtitle shows the revision,
+profiler and sample count. The graph covers the `OrderBook` variants of
+`BM_Matching_DeepBook`, `BM_SweepMultipleLevels` and `BM_Churn`. The comparison
+benchmarks still include `StdOrderBook`.
+
+Hardware counters, software counters and CPU sampling run independently.
+On GitHub-hosted VMs, the job temporarily sets `perf_event_paranoid` to 2
+when the original setting is higher, then restores it after profiling.
+The benchmark runs unprivileged. Native sampling produces `perf.data`,
+`perf_report.txt` and `perf_annotate.txt` in `perf-out/`. If perf produces
+no usable stacks, gperftools samples the same benchmark and saves `cpu.prof`.
+
+To regenerate the graph from either profiler, run these commands in the
+extracted bundle directory.
+
+```bash
+git clone https://github.com/brendangregg/FlameGraph
+git -C FlameGraph checkout 41fee1f99f9276008b7cd112fca19dc3ea84ac32
+perl FlameGraph/flamegraph.pl --title "OrderBook CPU hotspots" < perf-out/stacks.folded > cpu.svg
+```
 
 ## 6. Fuzzing
 

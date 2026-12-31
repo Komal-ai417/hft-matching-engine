@@ -437,3 +437,61 @@ TEST(StdReferenceEdgeCases, SideMapDoesNotLeakOnSellTakerFills) {
     EXPECT_EQ(sb.order_exists(rounds), false);
     EXPECT_EQ(sb.side_map_size(), 0u) << "side_map_ leaked on sell-taker fills";
 }
+
+// ── 12. Bitset-bit clearing after a level empties (mutation-testing
+// survivor regression): the missing-bitmap mutation (an emptied ask level
+// keeps its bitset bit set) survived the whole suite because nothing
+// re-checked price_level_count or a later best-price scan across that
+// price. These checks pin both observable consequences.
+TEST(OrderBookEdgeCases, EmptiedLevelClearsBitsetBit) {
+    Trades got;
+    OrderBook ob(100, 100, 0, 1000);
+    // Three asks; consume the best fully so its level empties by FILL.
+    ASSERT_EQ(ob.add_order(1, OrderType::Limit, 100, 5, Side::Sell, got.cb()), RejectReason::Accepted);
+    ASSERT_EQ(ob.add_order(2, OrderType::Limit, 200, 5, Side::Sell, got.cb()), RejectReason::Accepted);
+    ASSERT_EQ(ob.add_order(3, OrderType::Limit, 300, 5, Side::Sell, got.cb()), RejectReason::Accepted);
+    EXPECT_EQ(ob.price_level_count(Side::Sell), 3u);
+    got.clear();
+    ASSERT_EQ(ob.add_order(10, OrderType::Limit, 100, 5, Side::Buy, got.cb()), RejectReason::Accepted);
+    // Stop before another operation can follow an invalid best-price bit.
+    ASSERT_EQ(ob.price_level_count(Side::Sell), 2u) << "emptied level still counted (bitset bit not cleared)";
+    ASSERT_EQ(ob.best_ask(), 200u);
+    // Cancel-driven emptying: level 200 empties by CANCEL.
+    ASSERT_EQ(ob.cancel_order(2), RejectReason::Accepted);
+    ASSERT_EQ(ob.price_level_count(Side::Sell), 1u) << "cancel-emptied level still counted (bitset bit not cleared)";
+    // And the summary scan must skip the stale bits: rest far below 300
+    // and re-scan; a set-but-empty bit at 100/200 would surface as a
+    // wrong best ask after 300 disappears.
+    ASSERT_EQ(ob.cancel_order(3), RejectReason::Accepted);
+    EXPECT_FALSE(ob.has_asks());
+    ASSERT_EQ(ob.add_order(4, OrderType::Limit, 300, 5, Side::Sell, got.cb()), RejectReason::Accepted);
+    EXPECT_EQ(ob.best_ask(), 300u);
+    got.clear();
+    ASSERT_EQ(ob.add_order(11, OrderType::Limit, 300, 5, Side::Buy, got.cb()), RejectReason::Accepted);
+    EXPECT_FALSE(ob.has_asks())
+        << "stale bitset bits made an empty book look non-empty (best-ask scan hit a cleared level)";
+#if HFT_DEBUG_TOOLS
+    EXPECT_TRUE(ob.validate_book());  // the invariant checker cross-checks bits vs levels
+#endif
+}
+
+TEST(OrderBookEdgeCases, EmptiedLevelBitNotResurrectedByScan) {
+    // Mirror on the bid side: an emptied bid level must never be found by
+    // a downward best-bid scan (the stale-bit failure mode).
+    Trades got;
+    OrderBook ob(100, 100, 0, 1000);
+    ASSERT_EQ(ob.add_order(1, OrderType::Limit, 900, 5, Side::Buy, got.cb()), RejectReason::Accepted);
+    ASSERT_EQ(ob.add_order(2, OrderType::Limit, 800, 5, Side::Buy, got.cb()), RejectReason::Accepted);
+    got.clear();
+    // Sell crosses 900 only.
+    ASSERT_EQ(ob.add_order(10, OrderType::Limit, 900, 5, Side::Sell, got.cb()), RejectReason::Accepted);
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(ob.best_bid(), 800u);
+    // Empty 800 by cancel; a stale bit at 900 must not be re-found.
+    ASSERT_EQ(ob.cancel_order(2), RejectReason::Accepted);
+    EXPECT_FALSE(ob.has_bids());
+    EXPECT_EQ(ob.price_level_count(Side::Buy), 0u);
+#if HFT_DEBUG_TOOLS
+    EXPECT_TRUE(ob.validate_book());
+#endif
+}

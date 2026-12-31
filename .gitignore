@@ -42,3 +42,15 @@ verify-results/
 # Local CI dry-run scratch (scripts/local_dryrun.sh — mirrors ci.yml checks
 # before pushing; never commit build trees or captured logs)
 .dryrun/
+
+# Tool output for the validation dashboard (scripts/dashboard.py reads
+# results/*.txt, writes results/dashboard.html) — regenerate, do not commit
+results/
+
+# Historical market data (see data/README.md)
+data/raw/
+data/extracted/
+core dump (death-test artifact)
+core
+__pycache__/
+*.pyc
