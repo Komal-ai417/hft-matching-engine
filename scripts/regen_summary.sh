@@ -1,45 +1,45 @@
 #!/usr/bin/env bash
-# ============================================================================
-# regen_summary.sh — regenerate the complete 4-dataset historical checks
-# summary with the current build's hft_replay, preserving the bench_*.txt
-# files (which come from the longer --runs 5 benchmark, kept as-is).
-#
-# Output: results/historical_checks_summary.txt with, per dataset:
-#   reconstruct block (identity, untracked, agreement, quartiles,
-#   first divergence, verdict, one-step diagnostic)
-#   differential block (messages -> commands, verdict)
-# ============================================================================
-set -eu
+# Refresh the four historical checks. Preserve the last complete report on error.
+set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DATA="${1:-/home/z/my-project/download/data/extracted}"
+DATA="${1:-$ROOT/data/extracted}"
 OUT="${2:-$ROOT/results/historical_checks_summary.txt}"
 BIN="${HFT_REPLAY:-$ROOT/build-audit/hft_replay}"
-
-[ -x "$BIN" ] || { echo "regen: build hft_replay first ($BIN missing)" >&2; exit 1; }
+[[ -x "$BIN" ]] || { echo "Build hft_replay first ($BIN missing)" >&2; exit 1; }
 mkdir -p "$(dirname "$OUT")"
-: > "$OUT"
+work=$(mktemp -d "$(dirname "$OUT")/.replay.XXXXXX")
+trap 'rm -rf "$work"' EXIT
 
-run_ds() { # <msg.csv> <book.csv> <label>
-    local msg="$1" book="$2" label="$3"
-    echo "### $label — reconstruct" >> "$OUT"
-    # hft_replay exits nonzero on a MISMATCH verdict — that is the tool
-    # reporting an expected data limitation, not a script failure; the
-    # verdict itself is captured in the output. Do not abort on it.
-    "$BIN" reconstruct "$msg" "$book" >> "$OUT" 2>&1 || true
-    echo >> "$OUT"
-    echo "### $label — differential" >> "$OUT"
-    "$BIN" differential "$msg" x >> "$OUT" 2>&1 || true
-    echo >> "$OUT"
+run_dataset() {
+    local symbol=$1 depth=$2 rc=0
+    local stem="${symbol}_2012-06-21"
+    local prefix="$DATA/LOBSTER_SampleFile_${stem}_$depth/${stem}_34200000_57600000"
+    local message="${prefix}_message_$depth.csv" book="${prefix}_orderbook_$depth.csv"
+    local label="$symbol 2012-06-21 L$depth"
+    # Cold-start differences are valid observations. A parse error, missing
+    # data, zero coverage or a failed process cannot publish a new summary.
+    "$BIN" reconstruct "$message" "$book" >"$work/block" || rc=$?
+    if ! { [[ $rc == 0 ]] && grep -qx 'VERDICT: PASS' "$work/block"; } &&
+       ! { [[ $rc == 1 ]] && grep -qx 'VERDICT: MISMATCH' "$work/block"; }; then
+        echo "Invalid reconstruction for $label (exit $rc)" >&2
+        exit 1
+    fi
+    echo "### $label — reconstruct"
+    cat "$work/block"
+    echo
+    "$BIN" differential "$message" x >"$work/block" || { cat "$work/block" >&2; exit 1; }
+    grep -q '^VERDICT: PASS' "$work/block" &&
+        grep -Eq '^messages: [1-9][0-9]* -> commands: [1-9][0-9]* ' "$work/block" ||
+        { echo "Invalid differential result for $label" >&2; exit 1; }
+    echo "### $label — differential"
+    cat "$work/block"
+    echo
 }
 
-for L in 1 5; do
-    A="$DATA/LOBSTER_SampleFile_AAPL_2012-06-21_$L/AAPL_2012-06-21_34200000_57600000_message_$L.csv"
-    AB="$DATA/LOBSTER_SampleFile_AAPL_2012-06-21_$L/AAPL_2012-06-21_34200000_57600000_orderbook_$L.csv"
-    M="$DATA/LOBSTER_SampleFile_MSFT_2012-06-21_$L/MSFT_2012-06-21_34200000_57600000_message_$L.csv"
-    MB="$DATA/LOBSTER_SampleFile_MSFT_2012-06-21_$L/MSFT_2012-06-21_34200000_57600000_orderbook_$L.csv"
-    run_ds "$A" "$AB" "AAPL 2012-06-21 L$L"
-    run_ds "$M" "$MB" "MSFT 2012-06-21 L$L"
+for depth in 1 5; do
+    for symbol in AAPL MSFT; do
+        run_dataset "$symbol" "$depth" >>"$work/summary"
+    done
 done
-
-echo "regen: wrote $OUT"
-grep -c "VERDICT" "$OUT"
+mv "$work/summary" "$OUT"
+echo "Wrote $OUT"

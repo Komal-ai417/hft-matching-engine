@@ -35,8 +35,7 @@ void readme_example() {
     // with MarketOnEmptyBook — the documented IOC behaviour for market
     // orders that cannot trade.
     hft::Quantity filled = 0;
-    RejectReason r2 = ob.add_order(2, OrderType::Market, 0, 50, Side::Buy,
-                                   [](const Trade&) noexcept {}, &filled);
+    RejectReason r2 = ob.add_order(2, OrderType::Market, 0, 50, Side::Buy, [](const Trade&) noexcept {}, &filled);
     EXPECT_EQ(r2, RejectReason::MarketOnEmptyBook);
     EXPECT_EQ(filled, 0u);
 

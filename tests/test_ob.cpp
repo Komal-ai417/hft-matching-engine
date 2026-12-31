@@ -309,6 +309,7 @@ TEST(OrderBookTest, DuplicateIdAfterFullFill) {
                        [&](const Trade& t) noexcept { result_trades.push_back(t); });
     ASSERT_EQ(result_trades.size(), 1);
 
+    ASSERT_FALSE(ob.order_exists(1));
     // Reuse ID 1 — should work since it was fully filled and removed
     std::vector<Trade> result2_trades;
     EXPECT_EQ(ob.add_order(1, OrderType::Limit, 200, 5, Side::Sell,

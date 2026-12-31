@@ -32,49 +32,30 @@ if [ "$MODE" = "libfuzzer" ]; then
     exit "$rc"
 fi
 
-# Seed-sweep mode: run the differential suite with rotating seeds by
-# overriding the built-in seeds via repeated binary runs (the suite uses
-# fixed seeds for CI determinism; nightly sweeps widen coverage by looping).
-#
-# Seed semantics (see tests/test_differential_fuzz.cpp): the harness maps
-# every seed through a fixed per-config stride, so a given base value is
-# exactly reproducible, and different values never alias (the old
-# `seed | 1` state-mangling that collapsed even seeds onto odd ones is
-# gone — FuzzSeeding.AdjacentSeedsAreDistinct pins that).
-#
-# END-TO-END WIRING: the BASE now actually reaches the test binary via
-# HFT_FUZZ_SEED_BASE_ENV (runtime override, no rebuild). It used to be
-# echoed but never passed, so `seeds 2 1000` and `seeds 1 71` replayed
-# byte-identical default windows — the "repeated seed windows" defect.
-# FuzzSeeding.EnvBaseOverridesCompileTimeBase and the two probe tests pin
-# the wiring by comparing generated commands.
-#
-# Usage:  scripts/fuzz.sh seeds [count]           # count sweeps of the default window
-#         scripts/fuzz.sh seeds [count] [base]    # explicit reproducible base
-# The default window (base 1, count 4 per config, per-test strides) is the
-# CI-stable set. Rerunning with the same BASE reproduces the whole sweep
-# exactly; pointing BASE elsewhere (e.g. 1000) explores a disjoint window.
+# Each run prints its actual base and compiled window width. Advance by
+# that width and fail if an old binary silently ignores the requested base.
 COUNT="${2:-10}"
 BASE="${3:-1}"
+if ! [[ $COUNT =~ ^[1-9][0-9]{0,8}$ && $BASE =~ ^[1-9][0-9]{0,17}$ ]]; then
+    echo "usage: scripts/fuzz.sh seeds [positive-count] [positive-base]" >&2
+    exit 2
+fi
 BUILD="$ROOT/build-audit"
 if [ ! -x "$BUILD/hft_tests" ]; then
-    cmake -S "$ROOT" -B "$BUILD" -DCMAKE_BUILD_TYPE=Audit > /dev/null
-    cmake --build "$BUILD" --target hft_tests -j"$(nproc)" > /dev/null
+    cmake -S "$ROOT" -B "$BUILD" -DCMAKE_BUILD_TYPE=Audit -DHFT_BUILD_BENCHMARK=OFF
+    cmake --build "$BUILD" --target hft_tests -j"$(nproc)"
 fi
-echo "[*] differential seed sweep: $COUNT iterations (window base $BASE, wired via HFT_FUZZ_SEED_BASE_ENV)"
-for i in $(seq 1 "$COUNT"); do
-    if ! HFT_FUZZ_SEED_BASE_ENV="$BASE" "$BUILD/hft_tests" --gtest_filter='DifferentialFuzz.*:FuzzSeeding.*' > /dev/null 2>&1; then
-        echo "[X] differential divergence on iteration $i (replay: HFT_FUZZ_SEED_BASE_ENV=$BASE ./build-audit/hft_tests --gtest_filter='DifferentialFuzz.*')"
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+for ((i = 1; i <= COUNT; ++i)); do
+    if ! HFT_FUZZ_SEED_BASE_ENV="$BASE" "$BUILD/hft_tests" --gtest_filter='DifferentialFuzz.*:FuzzSeeding.*' >"$log" 2>&1; then
+        cat "$log" >&2
+        echo "Replay failing window with scripts/fuzz.sh seeds 1 $BASE" >&2
         exit 1
     fi
-    echo "[OK] sweep iteration $i (base $BASE)"
+    width=$(awk -v base="$BASE" '$1=="seed-window" && $2==base {print $3}' "$log")
+    [[ $width =~ ^[1-9][0-9]*$ ]] || { echo "Missing or incorrect seed window for $BASE" >&2; exit 1; }
+    echo "[OK] sweep $i, base $BASE, width $width"
+    BASE=$((BASE + width))
 done
-echo "ALL SWEEP ITERATIONS PASSED (base $BASE)"
-
-# An explicit reproducible range is available at runtime (no rebuild) via
-# the env override, or at compile time via CMake defines:
-#   HFT_FUZZ_SEED_BASE_ENV=<base> ./build-audit/hft_tests --gtest_filter='DifferentialFuzz.*'
-#   cmake -B build-replay -DCMAKE_BUILD_TYPE=Audit \
-#         -DHFT_FUZZ_SEED_BASE=<base> -DHFT_FUZZ_SEED_COUNT=<n>
-#   cmake --build build-replay --target hft_tests -j
-#   ./build-replay/hft_tests --gtest_filter='DifferentialFuzz.*' --gtest_repeat=<count>
+echo "ALL SWEEP ITERATIONS PASSED"

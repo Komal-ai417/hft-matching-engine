@@ -46,7 +46,10 @@ Verdict verify_alloc_sweep() {
     for (int round = 0; round < 100; ++round) {
         Quantity filled = 0;
         const RejectReason r = ob.add_order(2000 - round, OrderType::Limit, 1010, 50, Side::Buy, cb, &filled);
-        if (r == RejectReason::Accepted) ++sweeps; else ++rejections;
+        if (r == RejectReason::Accepted)
+            ++sweeps;
+        else
+            ++rejections;
         if (filled > 0) ++fills;
         if (ob.add_order(3000 + round, OrderType::Limit, 1000, 50, Side::Sell, cb) != RejectReason::Accepted)
             ++rejections, ++replenish;  // replenishment rejected
@@ -56,8 +59,9 @@ Verdict verify_alloc_sweep() {
     // The intended operation mix (100 sweeps, 100 replenishments) must
     // ACTUALLY OCCUR; this workload fails that requirement.
     if (sweeps != 100 || replenish != 0) {
-        return {false, "benchmark workload invalid: intended sweeps/replenishments did not occur "
-                       "(out-of-range ids rejected — measuring rejections, not matching)"};
+        return {false,
+                "benchmark workload invalid: intended sweeps/replenishments did not occur "
+                "(out-of-range ids rejected — measuring rejections, not matching)"};
     }
     return {true, nullptr};
 }
@@ -81,8 +85,9 @@ Verdict verify_sweep_claims() {
     }
     std::printf("[sweep-claims] sweeps=%zu/100 trades=%zu\n", sweeps, fills);
     if (sweeps > 0 && fills == 0) {
-        return {false, "benchmark falsely labelled: 'sweep' scenario executed zero trades "
-                       "(buy at 500 against asks at 1000+ never crosses)"};
+        return {false,
+                "benchmark falsely labelled: 'sweep' scenario executed zero trades "
+                "(buy at 500 against asks at 1000+ never crosses)"};
     }
     return {true, nullptr};
 }

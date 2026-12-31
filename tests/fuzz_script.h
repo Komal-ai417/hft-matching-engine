@@ -80,7 +80,7 @@ class ScriptDecoder {
         return true;
     }
 
-        /// Decode the next command. Returns false when a complete record is not
+    /// Decode the next command. Returns false when a complete record is not
     /// available (trailing fragment or end of input). `pos` is unchanged.
     /// A true return counts the command in `decoded()` exactly once.
     [[nodiscard]] bool next_command(DecodedCommand& out) noexcept {

@@ -17,24 +17,20 @@
      dependency; runs as a CTest entry in normal CI.
   2. **reconstruct** — a visible-order ledger (keyed by external id)
      applies feed events and is compared against the paired snapshots at
-     every requested rank, with mismatches categorized (cold start / hidden
-     liquidity / newly-revealed levels / beyond depth) and per-quartile
-     agreement printed. A labelled one-step diagnostic isolates
-     event-application semantics.
+     every requested rank. The counters record incorrect prices and
+     quantities. A separate one-step diagnostic starts at the previous
+     snapshot and distinguishes newly visible levels.
   3. **differential** — feed events are translated to engine commands
      (policy in ADR-0004) and replayed through BOTH `hft::OrderBook` and
      `StdOrderBook`; reject reason, filled quantity, ordered trades and
-     resting count must match after every command.
+     resting count, best prices and command ID membership must match
+     after every command.
 - **Consequences:**
-  - Failure attribution is unambiguous: a differential failure is an
-    engine bug; a reconstruction failure with a clean differential is a
-    feed-semantics or data limitation; a fixture failure is a contract
-    regression.
-  - The reconstruction verdict on the four LOBSTER samples is an honest
-    MISMATCH with measured causes (see
-    [docs/6_Data_And_Validation.md](../6_Data_And_Validation.md)) — the
-    tool reports the identity `matched + mismatched = compared` so a
-    broken comparison cannot masquerade as agreement.
+  - A differential mismatch requires investigation of both books and
+    the driver. A shared translation error may affect both equally.
+  - The four LOBSTER samples all produced a reconstruction MISMATCH.
+    The [measured discrepancies](../6_Data_And_Validation.md) describe
+    differences without assuming their cause.
   - The differential check gave the strongest historical result:
     1,332,753 commands with full engine/oracle parity across all four
     datasets.

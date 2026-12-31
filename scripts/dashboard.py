@@ -13,10 +13,11 @@ Usage: scripts/dashboard.py [--results DIR] [--out FILE] [--title STR]
                   (default: results/)
   --out FILE      output HTML path (default: <results>/dashboard.html)
 """
+from __future__ import annotations
+
 import argparse
 import datetime
 import html
-import json
 import re
 import sys
 from pathlib import Path
@@ -27,7 +28,7 @@ BENCH_RE = re.compile(
     re.M,
 )
 PHASE_RE = re.compile(
-    r"^(?P<phase>parse only|reconstruction|engine predecoded|reference \(1 run\)|end-to-end replay)\s*:"
+    r"^(?P<phase>parse only|reconstruction|engine predecoded|reference(?: \(1 run\))?|end-to-end replay)\s*:"
     r"\s*(?:median )?(?P<ms>[\d.]+) ms(?: \(spread (?P<spread>[\d.]+)\))? = (?P<rate>[\d,]+) (?P<unit>\w+)"
     r"(?:/sec)?(?P<tail>.*)$",
     re.M,
@@ -87,9 +88,15 @@ def parse_summary(text: str) -> dict:
     diffs = []
     for ln in lines:
         if ln.startswith("### "):
+            cur = None
             head = ln[4:].split(" — ")
             label = head[0].strip()
             section = head[1].strip() if len(head) > 1 else ""
+            if section == "differential":
+                # Missing counts or a truncated verdict must remain visible.
+                cur = dict(label=label, msgs=0, cmds=0, acc=0, rej=0, verdict="BLOCKED",
+                           rest="Incomplete differential output")
+                diffs.append(cur)
             continue
         if section == "reconstruct":
             rc = out["reconstruct"].setdefault(label, {"identity": None, "agreement": None,
@@ -115,17 +122,16 @@ def parse_summary(text: str) -> dict:
             if ln.startswith("messages: "):
                 m = SUMMARY_RE.match(ln)
                 if m:
-                    cur = {"msgs": int(m.group("msgs").replace(",", "")),
-                           "cmds": int(m.group("cmds").replace(",", "")),
-                           "acc": int(m.group("acc").replace(",", "")),
-                           "rej": int(m.group("rej").replace(",", "")),
-                           "label": label}
-                    diffs.append(cur)
+                    cur.update({k: int(m.group(k).replace(",", ""))
+                                for k in ("msgs", "cmds", "acc", "rej")})
             elif ln.startswith("VERDICT:"):
                 v = VERDICT_RE.match(ln)
-                if v and cur is not None:
+                if v:
                     cur["verdict"] = v.group("v")
                     cur["rest"] = v.group("rest").strip()
+    for d in diffs:
+        if d["verdict"] == "PASS" and not (0 < d["cmds"] <= d["msgs"] and d["acc"] + d["rej"] == d["cmds"]):
+            d.update(verdict="BLOCKED", rest="Missing or inconsistent command coverage")
     out["datasets"] = diffs
     return out
 
@@ -161,12 +167,13 @@ def render(benches: list[dict], summary: dict, title: str, generated_from: str) 
             ("engine predecoded", "engine", "#2ca02c"),
             ("end-to-end replay", "e2e", "#f58518"),
             ("reconstruction", "recon", "#9467bd"),
+            ("reference", "ref", "#d62728"),
             ("reference (1 run)", "ref", "#d62728"),
         ):
             p = ph.get(phase)
             if not p:
                 continue
-            # Scale bars against the slowest measured phase so every bar fits.
+            # Scale bars against the fastest measured phase so every bar fits.
             scale = max((p2["rate"] for p2 in ph.values()), default=1)
             pct = p["rate"] / max(scale * 1.15, 1) * 100
             rows += (
@@ -180,7 +187,7 @@ def render(benches: list[dict], summary: dict, title: str, generated_from: str) 
             f"<table><thead><tr><th>Phase</th><th>median</th><th>rate</th><th></th></tr></thead>"
             f"<tbody>{rows}</tbody></table>"
             f"<p class=\"note\">Bars are scaled to the fastest measured phase. Engine rate uses commands, "
-            f"parse/replay use events; reference is the StdOrderBook oracle on the identical stream.</p></section>"
+            f"parse and replay use events. The reference runs the identical command stream.</p></section>"
         )
 
     for d in summary["datasets"]:
@@ -211,8 +218,8 @@ def render(benches: list[dict], summary: dict, title: str, generated_from: str) 
             f'<section class="tbl"><h2>{html.escape(rlabel)} — reconstruction agreement by quartile</h2>'
             "<table><thead><tr><th>Quartile</th><th>agree / total</th><th>%</th><th></th></tr></thead>"
             f"<tbody>{qrows}</tbody></table>"
-            f"<p class=\"note\">{agree} Quartile 1 is the window opening: pre-window orders dominate the "
-            "snapshot; agreement decays as they leave the book — see docs/6_Data_And_Validation.md.</p></section>"
+            f"<p class=\"note\">Reconstruction {rc['verdict'] or 'incomplete'}.{agree} Reconstruction starts with an empty book. "
+            "The feed only describes changes in the visible window. See docs/6_Data_And_Validation.md.</p></section>"
         )
 
     ident = ""
@@ -220,7 +227,7 @@ def render(benches: list[dict], summary: dict, title: str, generated_from: str) 
         if not rc["identity"]:
             continue
         i = rc["identity"]
-        ok = i["m"] + i["x"] == i["c"]
+        ok = i["c"] > 0 and i["m"] + i["x"] == i["c"]
         cls = "ok" if ok else "bad"
         ident += (
             f"<p class=\"note\">{html.escape(rlabel)}: matched {i['m']:,} + mismatched {i['x']:,} "
@@ -264,14 +271,13 @@ footer {{ color:var(--mut); font-size:.8rem; margin-top:26px; }}
 </style></head><body><div class="wrap">
 <h1>{html.escape(title)}</h1>
 <p class="sub">Generated {now} from {html.escape(generated_from)} — every number below is tool output,
-nothing is hand-entered. Regenerate with <code>scripts/dashboard.py --results results</code>.</p>
+nothing is hand-entered. Regenerate with <code>python3 scripts/dashboard.py --results results</code>.</p>
 <div class="cards">{''.join(cards[:4])}</div>
 {''.join(cards[4:]) if len(cards) > 4 else ''}
 <section class="tbl"><h2>Differential validation — engine vs StdOrderBook on historical commands</h2>
 <div class="tablewrap"><table><thead><tr><th>Dataset</th><th>Commands</th><th>accepted / rejected</th><th>Verdict</th></tr></thead>
 <tbody>{''.join(verdict_rows)}</tbody></table></div>
-<p class="note">Rejects are expected (duplicate ids, out-of-range, pool exhaustion under load) —
-the check requires engine and oracle to agree on every command's outcome, trades and resting count.</p></section>
+<p class="note">A translated cancel can target an order that already traded. The check requires engine and oracle to agree on every command's outcome, trades and resting count.</p></section>
 {quart}
 {ident}
 <footer>hft-matching-engine · validation dashboard · numbers from hft_replay (bench / reconstruct / differential)</footer>
@@ -293,11 +299,11 @@ def main() -> int:
     benches = []
     for f in sorted(rdir.glob("bench_*.txt")):
         try:
-            b = parse_bench(f.read_text())
+            b = parse_bench(f.read_text(encoding="utf-8"))
         except OSError as e:
             print(f"dashboard: cannot read {f}: {e}", file=sys.stderr)
             continue
-        if b:
+        if b and {"end-to-end replay", "engine predecoded"} <= b["phases"].keys():
             b["_src"] = f.name
             benches.append(b)
 
@@ -305,7 +311,7 @@ def main() -> int:
     sf = rdir / "historical_checks_summary.txt"
     if sf.exists():
         try:
-            summary = parse_summary(sf.read_text())
+            summary = parse_summary(sf.read_text(encoding="utf-8"))
         except OSError as e:
             print(f"dashboard: cannot read {sf}: {e}", file=sys.stderr)
 
@@ -327,6 +333,8 @@ def main() -> int:
         eng = b["phases"].get("engine predecoded")
         print(f"  {b['name']}: e2e {m(e2e['rate'])} ev/s, engine {m(eng['rate'])} cmds/s, "
               f"speedup {b.get('speedup', 0)}x")
+    if sf.exists() and (not n_diff or any(d["verdict"] != "PASS" for d in summary["datasets"])):
+        return 1
     return 0
 
 

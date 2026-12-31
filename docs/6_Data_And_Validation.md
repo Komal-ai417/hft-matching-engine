@@ -1,117 +1,127 @@
-# Data & Validation — Historical Replay
+# Historical replay and validation
 
-This document explains the three historical-data checks behind
-`tools/hft_replay`, the verdicts they produced on the four LOBSTER sample
-datasets, and every known limitation of replaying a filtered message
-stream against top-of-book snapshots. For how to obtain and verify the
-data itself, see [data/README.md](../data/README.md).
+The replay tool answers three different questions. The [data guide](../data/README.md)
+lists the four LOBSTER archives, checksums and pairing instructions. The
+[translation policy](adr/0004-replay-translation.md) describes the event mapping.
 
-## The three checks
+| Mode | What passes |
+| --- | --- |
+| `fixtures` | Hand-computed book operations, ledger totals and the intentional disagreement check all behave as expected. |
+| `reconstruct` | After every message the ledger agrees with all published ranks, including price, size and empty slots on both sides. |
+| `differential` | At least one command is issued and the engine and reference agree after every command. |
 
-`hft_replay` separates three questions that are easy to conflate:
+The sample results below use GCC 14.2 and the Audit build. Each row covers
+one symbol on 2012-06-21. The L1 and L5 samples overlap. Totals count
+work done across four runs, so they can include the same market event twice.
 
-| Mode | Question | Compares against | Verdict semantics |
-| --- | --- | --- | --- |
-| `fixtures` | Does the engine still implement the documented contract? | Hand-computed traces | PASS only if every step matches exactly (0 exit on success) |
-| `reconstruct` | Do the feed events explain the published snapshots? | The paired orderbook CSV | PASS if every compared row agrees; mismatches are categorized by reason, never hidden |
-| `differential` | Do two independent implementations agree when driven with the same commands from real events? | `StdOrderBook` (std::map/list oracle) | PASS only if reject reason, filled quantity, ordered trades and resting count match after EVERY command |
+## Engine versus reference
 
-The checks are deliberately layered: `fixtures` needs no data and runs in
-CI (`ctest` entry `hft_replay_fixtures`); `reconstruct` validates our
-*understanding of the feed*; `differential` validates the *engine* on a
-real workload shape. A bug in the engine cannot be masked by a bug in the
-feed adapter because the two checks compare different things, and the
-differential check drives both books through the identical translation.
+| Dataset | Messages | Commands | Accepted | Rejected | Skipped | Verdict |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| AAPL L1 | 118,497 | 92,019 | 87,579 | 4,440 | 26,478 | PASS |
+| AAPL L5 | 301,587 | 275,913 | 267,294 | 8,619 | 25,674 | PASS |
+| MSFT L1 | 411,409 | 385,535 | 367,358 | 18,177 | 25,874 | PASS |
+| MSFT L5 | 595,800 | 579,286 | 575,004 | 4,282 | 16,514 | PASS |
 
-## Translation policy (feed events → engine commands)
+`OrderBook` and `StdOrderBook` agreed on **1,332,753 translated commands**.
+The checker compares the return code, filled quantity, each ordered trade
+(maker ID, taker ID, price, size), resting count, best bid and ask including
+empty sides, and whether the command ID remains live. Both books consume
+the same translation. An error shared by the translator can go undetected.
 
-Each mapping is documented; anything not expressible in the engine's
-public contract is skipped and **counted**, never silently dropped.
+Submissions create limit orders. A deletion cancels the mapped ID. For a
+visible execution the adapter sends an opposite-side market order of the
+reported size. It can fill a different maker because the feed omits the
+aggressor's instructions. Deletions and executions without a prior ID
+mapping are skipped. Type 2 would require a priority-preserving reduction.
+The adapter skips it along with hidden executions, cross trades and halts.
+A translated cancel can fail if an earlier synthetic taker filled the order.
+Both books must return the same result for that cancel.
 
-| LOBSTER event | Translation | Exact? |
-| --- | --- | --- |
-| 1 — new limit order | `add_order(Limit, price, size, side)` with the external id remapped into the engine's uint32 id space | exact |
-| 2 — partial cancel (in-place size reduction, priority kept) | **skipped** — the engine's contract has no priority-preserving reduce; cancel+re-add loses time priority, which would falsify the trace | skipped, counted |
-| 3 — deletion | `cancel_order(id)` | exact |
-| 4 — execution of a visible order | a synthetic opposite-side **market** taker of the executed size consumes the maker. This is a *derived* workload: the historical aggressor's own instruction is not in the data | derived (clearly labelled) |
-| 5 — hidden execution, 6 — halt, 7 — other | **skipped** — hidden orders are, by definition, not part of the visible book the engine models | skipped, counted |
+## Ledger versus published snapshots
 
-## Verdicts on the four sample datasets
+**All four reconstructions returned MISMATCH.** Only 5 of 1,427,293 rows
+matched every visible rank. Requiring the actual best prices to match
+catches a stale snapshot even if the quantities still match at its listed
+prices. Starting from an empty book and receiving only changes inside a
+limited window can leave orders missing or stale. The counters describe
+observations. They cannot identify the cause of each discrepancy.
 
-Measured on the sandbox environment (2 vCPU, GCC 14.2.0, Audit build).
+| Dataset | Exact rows | Compared rows | Rows with a price or rank mismatch | Unknown order IDs |
+| --- | ---: | ---: | ---: | ---: |
+| AAPL L1 | 2 | 118,497 | 118,490 | 14,980 |
+| AAPL L5 | 2 | 301,587 | 301,578 | 12,197 |
+| MSFT L1 | 1 | 411,409 | 411,301 | 19,409 |
+| MSFT L5 | 0 | 595,800 | 593,451 | 8,010 |
 
-### Differential matching — PASS on all four datasets
+The ledger tracks visible IDs and total size by side and price. It applies
+types 1–4 and compares the ordered top N against the paired row, even for
+a skipped event. A row may have both a price mismatch at one rank and a
+size mismatch at another. The quantity counters only compare equal prices.
 
-| Dataset | Messages | Commands (accepted / rejected) | Skipped | Verdict |
-| --- | ---: | ---: | ---: | --- |
-| AAPL 2012-06-21 L1 | 118,497 | 92,019 (87,579 / 4,440) | 26,478 | **PASS — full parity** |
-| AAPL 2012-06-21 L5 | 301,587 | 275,913 (267,294 / 8,619) | 25,674 | **PASS — full parity** |
-| MSFT 2012-06-21 L1 | 411,409 | 385,535 (367,358 / 18,177) | 25,874 | **PASS — full parity** |
-| MSFT 2012-06-21 L5 | 595,800 | 579,286 (575,004 / 4,282) | 16,514 | **PASS — full parity** |
+### One-step diagnostic
 
-Every command's reject reason, `filled_out`, full trade vector
-(maker id, taker id, price, quantity — in order) and resting count matched
-between `OrderBook` and `StdOrderBook`. 1,332,753 commands in total.
+To isolate a single transition, start from the previous snapshot and apply
+the next event to the aggregate at its side and price. Snapshots lack order
+IDs. When a whole level disappears, the last rank can expose a previously
+invisible price. The diagnostic counts this separately if all other ranks
+match and the new level lies beyond the previous boundary.
 
-### Reconstruction — MISMATCH, with measured root causes
+| Dataset | Transitions | Consistent | Newly revealed | Inconsistent | Beyond depth |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AAPL L1 | 118,496 | 88,425 | 30,071 | 0 | 0 |
+| AAPL L5 | 301,586 | 221,944 | 79,642 | 0 | 0 |
+| MSFT L1 | 411,408 | 409,377 | 2,031 | 0 | 0 |
+| MSFT L5 | 595,799 | 593,762 | 2,037 | 0 | 0 |
 
-Full-book reconstruction from a filtered stream cannot fully succeed, and
-we report exactly how it fails instead of hiding it. Three effects
-dominate, each visible as its own counter in the tool's output:
+The first row has no predecessor. Reseeding each transition hides accumulated
+drift, so this diagnostic never changes the reconstruction verdict.
 
-1. **Cold start.** Orders resting when the sample window opens have no
-   type-1 submission in the data, so the ledger starts short of liquidity.
-   Agreement improves as those orders leave the book (the tool prints
-   per-quartile agreement to make the decay visible).
-2. **Hidden liquidity.** A type-5 execution consumes size the visible
-   book never had, leaving the ledger long at that level. These are
-   counted per row (`long liquidity`) and per event (`unsupported types`).
-3. **The visibility boundary.** With depth-N snapshots, any event priced
-   outside the current top N ranks refers to orders we cannot see. The
-   one-step diagnostic counts these separately (`beyond depth`,
-   `newly-revealed levels`) so they are not mistaken for application
-   errors.
+## Reproduction
 
-The identity `matched + mismatched = compared` and
-`compared + unverifiable = total` hold on every run; a divergence that
-broke the arithmetic would print `BROKEN` and exit nonzero.
+Build the Audit configuration as described in the [README](../README.md).
+CTest runs five built-in fixtures, including a negative control that removes
+one resting order from only the engine. With Python 3.8 or newer CTest also
+runs the synthetic CSV checks. On Unix it exercises the reporting scripts.
+These tests work without market data.
 
-### One-step diagnostic (clearly labelled)
+```bash
+ctest --test-dir build-audit --output-on-failure
+bash scripts/regen_summary.sh data/extracted
+python3 scripts/dashboard.py --results results
+```
 
-Seeding the ledger from snapshot k−1 and applying only event k isolates
-event-application semantics from the cold start. Consistency on the four
-datasets: AAPL L1 55.8%, AAPL L5 51.5%, MSFT L1 50.8%, MSFT L5 49.8% of
-steps, with the remainder accounted for by newly-revealed levels and
-untracked ids as above. **This is a diagnostic; the long-run
-reconstruction verdict above is the claim of record.**
+The summary script requires all four pairs. It records explicit snapshot
+mismatches and only replaces the previous report after every differential
+check passes. The dashboard flags zero, missing or inconsistent coverage.
 
-## Controlled fixtures
+```bash
+d=data/extracted/LOBSTER_SampleFile_AAPL_2012-06-21_5
+m=$d/AAPL_2012-06-21_34200000_57600000_message_5.csv
+b=$d/AAPL_2012-06-21_34200000_57600000_orderbook_5.csv
+./build-audit/hft_replay manifest "$m" "$b"
+./build-audit/hft_replay differential "$m" x --limit 1000 --trace
+HFT_REPLAY=./build-audit/hft_replay bash scripts/replay_debug.sh "$m" --at 100
+./build-audit/hft_replay reconstruct "$m" "$b"
+```
 
-`hft_replay fixtures` runs four hand-computed traces, including the
-two-book regression trace from the design document (both cancel entry
-points, slot reuse by a different id, exact trade tuples, both books'
-final state), its bid/ask mirror at reflected prices, and the ledger
-arithmetic fixture (totals 10/25/21/15 with FIFO preserved). These pin
-behaviour the historical data cannot express (e.g. the type-2 reduce we
-refuse to translate).
+The differential command reads messages only. Its `--limit` counts input
+rows before translation. The debugger compares three traces of commands
+and fills, and accepts the snapshot file as a second argument for a
+row-by-row view. A mismatch returns 1, including when the debugger runs
+reconstruction. `--full` prints each rank comparison result by row.
+Malformed or empty input and unequal pair lengths fail validation.
+Incorrect command-line usage returns 2.
 
-## Throughput on the historical workload
+## Benchmark scope
 
-See `results/` and the README's performance section. On this sandbox:
-parse 11–14 M events/s, engine 13–15 M cmds/s on predecoded commands,
-end-to-end replay 6.3–7.4 M events/s, with the `StdOrderBook` reference
-driven by the identical command stream for a same-driver comparison.
-
-## Known limitations
-
-* **No aggressor instructions.** Type-4 events tell us a resting order
-  was consumed; the taker's actual order (price limit, time-in-force) is
-  not in the data. The differential check therefore proves engine/oracle
-  agreement on a *derived* workload, not a re-creation of history.
-* **Type-2 reduce not modelled.** Priority-preserving reductions are
-  skipped (see the translation table). A future `reduce_order` API could
-  make this exact; see ADR-0004.
-* **Top-N visibility.** All snapshot comparisons are bounded by the
-  requested depth; deeper levels are unverifiable by construction.
-* **Single day, two symbols.** The four samples are one trading day of
-  AAPL and MSFT. Broadening needs more datasets, not code changes.
+`hft_replay bench` requires a valid data pair and a positive run count.
+It reports medians and the maximum minus minimum time across runs. Parsing
+starts with message bytes in memory. Reconstruction decodes snapshots,
+applies predecoded messages, compares ranks and reports actual agreement.
+The engine and reference each use a fresh book and the same predecoded
+commands and counting callback. Their rates use issued commands. End-to-end
+replay times one continuous message parse, translation and matching pass,
+with input events as the denominator. Disk I/O and book construction are
+outside the timers. The benchmark compares aggregate results across runs.
+Use `differential` for per-command validation.

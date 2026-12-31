@@ -23,9 +23,8 @@
 // RNG & SEEDS
 // ——————————
 // The generator is an xorshift64*: a pure function of its state, so a run
-// is exactly reproducible from (seed, config, op count). Seeds are ODD by
-// construction (the state advances only through xors and multiplies; the
-// zero state is unreachable). FuzzRng therefore seeds with the value AS
+// is exactly reproducible from (seed, config, op count). Both odd and even nonzero seeds are valid.
+// FuzzRng seeds with the value AS
 // GIVEN — the old constructor's `seed | 1` silently aliased every even seed
 // to its successor, halving the effective seed space and making "seed 4"
 // and "seed 5" produce identical streams. Seeding with 0 aborts as a
@@ -51,8 +50,11 @@
 
 #include <gtest/gtest.h>
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include "../src/OrderBook.h"
@@ -108,42 +110,27 @@ struct TradeLog {
     }
 };
 
-/// Runs one random op against both books and returns both results.
-/// ~6% of ops use an adversarial out-of-range id (0 or max_order_id + 1):
-/// both books must bounce them identically on every entry path. This
-/// guards the cancel-id bounds divergence class (the oracle once answered
-/// CancelFailed where the engine answers OutOfBoundsOrderId — invisible
-/// to the fuzzer until ids actually left the valid range).
-OpResult run_op(OrderBook& engine, StdOrderBook& ref, FuzzRng& rng, Price min_p, Price max_p, uint32_t id_span,
-                int cancel_weight_pct, TradeLog& et, TradeLog& rt, size_t& cancel_attempts, size_t& cancel_hits_live) {
+struct FuzzCommand {
+    OrderId id;
+    OrderType type;
+    Price price;
+    Quantity qty;
+    Side side;
+    bool direct_cancel;
+    bool operator==(const FuzzCommand&) const = default;
+};
+
+// Both the seed tests and the differential driver use the actual commands.
+FuzzCommand generate_command(FuzzRng& rng, Price min_p, Price max_p, uint32_t id_span, int cancel_weight_pct) {
     const uint32_t roll = rng.next(100);
     OrderId id = 1 + rng.next(id_span);
     if (rng.next(100) < 6) {
         id = (rng.next(2) == 0) ? 0 : id_span + 9;  // zero / max_order_id + 1
     }
 
-    const int cw_half = cancel_weight_pct / 2;
-    if (static_cast<int>(roll) < cw_half) {
-        // Cancel via the direct API.
-        et.v.clear();
-        rt.v.clear();
-        ++cancel_attempts;
-        RejectReason e = engine.cancel_order(id);
-        RejectReason r = ref.cancel_order(id);
-        if (e == RejectReason::Accepted) ++cancel_hits_live;
-        return {e, r, 0, 0};
-    }
     if (static_cast<int>(roll) < cancel_weight_pct) {
-        // Cancel via the add_order entry path.
-        et.v.clear();
-        rt.v.clear();
-        ++cancel_attempts;
-        RejectReason e = engine.add_order(id, OrderType::Cancel, 0, 0, Side::Buy, et.cb());
-        RejectReason r = ref.add_order(id, OrderType::Cancel, 0, 0, Side::Buy, rt.cb());
-        if (e == RejectReason::Accepted) ++cancel_hits_live;
-        return {e, r, 0, 0};
+        return {id, OrderType::Cancel, 0, 0, Side::Buy, static_cast<int>(roll) < cancel_weight_pct / 2};
     }
-
     Side side = (rng.next(2) == 0) ? Side::Buy : Side::Sell;
     Quantity qty = 1 + rng.next(40);
     Price price = min_p + rng.next(max_p - min_p + 1);
@@ -151,16 +138,24 @@ OpResult run_op(OrderBook& engine, StdOrderBook& ref, FuzzRng& rng, Price min_p,
     const int limit_cut = cancel_weight_pct + rest * K_LIMIT_PCT / 100;
     OrderType type = (static_cast<int>(roll) < limit_cut) ? OrderType::Limit : OrderType::Market;
 
+    return {id, type, type == OrderType::Market ? 0 : price, qty, side, false};
+}
+
+OpResult run_op(OrderBook& engine, StdOrderBook& ref, FuzzRng& rng, Price min_p, Price max_p, uint32_t id_span,
+                int cancel_weight_pct, TradeLog& et, TradeLog& rt, size_t& cancel_attempts, size_t& cancel_hits_live) {
+    const auto cmd = generate_command(rng, min_p, max_p, id_span, cancel_weight_pct);
     et.v.clear();
     rt.v.clear();
     Quantity ef = 0, rf = 0;
-    RejectReason e, r;
-    if (type == OrderType::Market) {
-        e = engine.add_order(id, OrderType::Market, 0, qty, side, et.cb(), &ef);
-        r = ref.add_order(id, OrderType::Market, 0, qty, side, rt.cb(), &rf);
-    } else {
-        e = engine.add_order(id, OrderType::Limit, price, qty, side, et.cb(), &ef);
-        r = ref.add_order(id, OrderType::Limit, price, qty, side, rt.cb(), &rf);
+    auto apply = [&](auto& book, TradeLog& log, Quantity& filled) {
+        if (cmd.direct_cancel) return book.cancel_order(cmd.id);
+        return book.add_order(cmd.id, cmd.type, cmd.price, cmd.qty, cmd.side, log.cb(), &filled);
+    };
+    const RejectReason e = apply(engine, et, ef);
+    const RejectReason r = apply(ref, rt, rf);
+    if (cmd.type == OrderType::Cancel) {
+        ++cancel_attempts;
+        if (e == RejectReason::Accepted) ++cancel_hits_live;
     }
     return {e, r, ef, rf};
 }
@@ -232,20 +227,26 @@ void run_differential(uint64_t seed, Price min_p, Price max_p, uint32_t id_span,
 #endif
     }
 
-    // The cancel mix must actually exercise cancels: an engine/config pair
-    // that never attempts (or never lands) a cancel would silently skip the
-    // cancel parity surface. Attempts are statistically guaranteed at any
-    // nonzero weight (>= 8% * 3000 ops); hits on LIVE orders require the
-    // random cancel id to collide with a resting id, which depends on the
-    // id density — a mostly-empty book at the end of a round explains zero
-    // hits, so the hit assertion is gated on the book being non-empty.
+    // A random cancel can miss every live ID, especially in a sparse
+    // book. Exercise a known live victim before the final drain in that case.
     EXPECT_GT(cancel_attempts, 0u) << "cancel weight " << cancel_weight_pct << "% produced zero attempts";
-    if (engine.active_order_count() > 0) {
-        EXPECT_GT(cancel_hits_live, 0u) << "non-empty book but no cancel ever hit a live order (seed " << seed << ")";
+    ASSERT_EQ(engine.active_order_count(), ref.active_order_count());
+    if (engine.active_order_count() > 0 && cancel_hits_live == 0) {
+        OrderId victim = 1;
+        while (victim <= id_span && !ref.order_exists(victim)) ++victim;
+        ASSERT_LE(victim, id_span);
+        ASSERT_TRUE(engine.order_exists(victim));
+        ++cancel_attempts;
+        ASSERT_EQ(engine.cancel_order(victim), RejectReason::Accepted);
+        ASSERT_EQ(ref.cancel_order(victim), RejectReason::Accepted);
+        ASSERT_FALSE(engine.order_exists(victim));
+        ASSERT_EQ(engine.active_order_count(), ref.active_order_count());
+        ++cancel_hits_live;
     }
-    // And the hit rate should track the weight within a factor: with 15%
-    // weight and a full book most attempts should find something.
-    EXPECT_LT(cancel_hits_live, cancel_attempts + 1) << "hits exceed attempts (counting bug)";
+    if (engine.active_order_count()) {
+        EXPECT_GT(cancel_hits_live, 0u);
+    }
+    EXPECT_LE(cancel_hits_live, cancel_attempts);
 
     // Full resting-liquidity reconciliation.
     reconcile_final_state(engine, ref, drain_id, seed);
@@ -280,9 +281,10 @@ namespace {
 uint64_t effective_seed_base() {
     const char* env = std::getenv("HFT_FUZZ_SEED_BASE_ENV");
     if (env != nullptr) {
-        char* end = nullptr;
-        const unsigned long long v = std::strtoull(env, &end, 10);
-        if (end != env && *end == '\0' && v >= 1 && v <= 0xFFFF'FFFF'FFFF'FFFFull) {
+        uint64_t v = 0;
+        const auto* end = env + std::strlen(env);
+        auto parsed = std::from_chars(env, end, v);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && v > 0 && v <= UINT64_MAX - (HFT_FUZZ_SEED_COUNT - 1)) {
             return v;
         }
         std::fprintf(stderr, "FuzzSeeding: HFT_FUZZ_SEED_BASE_ENV='%s' is not a usable base; using default\n", env);
@@ -310,6 +312,7 @@ constexpr int FUZZ_OPS = 3'000;  // per seed; tuned for CI runtime
 }  // namespace
 
 TEST(DifferentialFuzz, BaselineMinPriceZero) {
+    std::printf("seed-window %llu %d\n", static_cast<unsigned long long>(effective_seed_base()), HFT_FUZZ_SEED_COUNT);
     for (uint64_t seed : sweep_seeds(7919)) run_differential(seed, 0, 2000, 500, 600, FUZZ_OPS);
 }
 
@@ -403,26 +406,28 @@ TEST(FuzzSeeding, SeedZeroAbortsAsHarnessBug) {
 // COMPARING GENERATED COMMANDS (an RNG-state check alone cannot detect a
 // missing script-to-binary link).
 namespace {
-uint32_t rng_state_fingerprint(const FuzzRng& rng) { return static_cast<uint32_t>(rng.s ^ (rng.s >> 32)); }
-
-/// Replay `ops` operations with the same generator a sweep uses and
-/// capture a fingerprint of the RNG state after every op — the generated
-/// command stream in comparable form. Books are small so the probe is
-/// cheap; parity itself is already checked by run_differential.
-std::vector<uint32_t> probe_commands(int ops, uint64_t seed, Price min_p, Price max_p, uint32_t id_span) {
-    std::vector<uint32_t> fingerprints;
-    fingerprints.reserve(static_cast<size_t>(ops));
-    OrderBook engine(id_span + 8, 64, min_p, max_p);
-    StdOrderBook ref(id_span + 8, 64, min_p, max_p);
+std::vector<FuzzCommand> probe_commands(int ops, uint64_t seed, Price min_p, Price max_p, uint32_t id_span) {
+    std::vector<FuzzCommand> commands;
     FuzzRng rng(seed);
-    TradeLog et, rt;
-    size_t ca = 0, ch = 0;
-    for (int op = 0; op < ops; ++op) {
-        (void)run_op(engine, ref, rng, min_p, max_p, id_span, 15, et, rt, ca, ch);
-        fingerprints.push_back(rng_state_fingerprint(rng));
-    }
-    return fingerprints;
+    for (int i = 0; i < ops; ++i) commands.push_back(generate_command(rng, min_p, max_p, id_span, 15));
+    return commands;
 }
+
+class SeedEnvironment {
+    static constexpr const char* key = "HFT_FUZZ_SEED_BASE_ENV";
+    const bool had_value = std::getenv(key) != nullptr;
+    const std::string original = had_value ? std::getenv(key) : "";
+
+   public:
+    ~SeedEnvironment() { set(had_value ? original.c_str() : nullptr); }
+    void set(const char* value) const {
+#ifdef _WIN32
+        EXPECT_EQ(_putenv_s(key, value ? value : ""), 0);
+#else
+        EXPECT_EQ(value ? ::setenv(key, value, 1) : ::unsetenv(key), 0);
+#endif
+    }
+};
 }  // namespace
 
 TEST(FuzzSeeding, SameSeedReproducesIdenticalCommands) {
@@ -445,9 +450,10 @@ TEST(FuzzSeeding, DifferentSeedsDifferInCommands) {
 
 TEST(FuzzSeeding, EnvBaseOverridesCompileTimeBase) {
     // The env var must actually CHANGE the swept seeds (the wiring itself).
-    ::setenv("HFT_FUZZ_SEED_BASE_ENV", "12345", 1);
+    SeedEnvironment env;
+    env.set("12345");
     const auto with_env = sweep_seeds(7919);
-    ::unsetenv("HFT_FUZZ_SEED_BASE_ENV");
+    env.set(nullptr);
     const auto without_env = sweep_seeds(7919);
     ASSERT_EQ(with_env.size(), without_env.size());
     for (size_t i = 0; i < with_env.size(); ++i) {
@@ -458,11 +464,12 @@ TEST(FuzzSeeding, EnvBaseOverridesCompileTimeBase) {
 
 TEST(FuzzSeeding, InvalidEnvBaseFallsBackWithDiagnostic) {
     // 0 and garbage fall back to the compile-time base (never abort).
-    ::setenv("HFT_FUZZ_SEED_BASE_ENV", "0", 1);
+    SeedEnvironment env;
+    env.set("0");
     const auto zero = sweep_seeds(7919);
-    ::setenv("HFT_FUZZ_SEED_BASE_ENV", "not-a-number", 1);
+    env.set("not-a-number");
     const auto garbage = sweep_seeds(7919);
-    ::unsetenv("HFT_FUZZ_SEED_BASE_ENV");
+    env.set(nullptr);
     const auto fallback = sweep_seeds(7919);
     EXPECT_EQ(zero, fallback) << "base 0 must fall back to the compile-time base";
     EXPECT_EQ(garbage, fallback) << "garbage base must fall back to the compile-time base";

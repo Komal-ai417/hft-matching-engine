@@ -20,8 +20,8 @@
 //   3 deletion (full removal of the remaining order)
 //   4 execution of a visible limit order
 //   5 execution of a hidden limit order
-//   6 trading halt indicator (direction: 1 halt, -1 quote-only, -2 resume)
-//   7 other (e.g. auction matches / crosses in newer files)
+//   6 cross trade (including auctions)
+//   7 trading halt indicator (price: -1 halt, 0 quote-only, 1 resume)
 //
 // Prices are integers in units of 1/10,000 of a dollar; direction -1/1
 // gives the side (1 = buy/bid side, -1 = sell/ask side). Times are seconds
@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -44,8 +45,8 @@ struct Message {
     int event_type = 0;         // 1..7 (LOBSTER semantics, above)
     uint64_t order_id = 0;      // external feed id (NOT an engine id)
     uint32_t size = 0;
-    int64_t price = 0;          // 1/10,000 dollar units; may be -9999999999 ("dummy"/unknown)
-    int direction = 0;          // +1 buy side, -1 sell side
+    int64_t price = 0;  // 1/10,000 dollar units; may be -9999999999 ("dummy"/unknown)
+    int direction = 0;  // +1 buy side, -1 sell side
 };
 
 /// One orderbook-file row: per level, ask price/size then bid price/size.
@@ -58,13 +59,6 @@ struct BookRow {
         uint64_t bid_size = 0;
     };
     std::vector<Level> levels;
-};
-
-/// Parse result: false with `error` set on malformed input.
-struct ParseResult {
-    bool ok = false;
-    std::string error;
-    size_t line = 0;  // 1-based line number of the failure
 };
 
 /// Parse a decimal timestamp ("34200.004241176") into integer nanoseconds
@@ -94,14 +88,15 @@ inline bool parse_timestamp_ns(const char* begin, const char* end, uint64_t& out
         if (len == 0) return false;
         size_t take = len > 9 ? 9 : len;
         uint64_t frac_val = 0;
-        for (size_t i = 0; i < take; ++i) {
+        for (size_t i = 0; i < len; ++i) {
             if (frac[i] < '0' || frac[i] > '9') return false;
-            frac_val = frac_val * 10 + static_cast<uint64_t>(frac[i] - '0');
+            if (i < take) frac_val = frac_val * 10 + static_cast<uint64_t>(frac[i] - '0');
         }
-        static constexpr uint64_t kPow10[10] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000,
-                                                1000000000};
+        static constexpr uint64_t kPow10[10] = {1,      10,      100,      1000,      10000,
+                                                100000, 1000000, 10000000, 100000000, 1000000000};
         nanos = frac_val * kPow10[9 - take];
     }
+    if (secs > (UINT64_MAX - nanos) / 1000000000ULL) return false;
     out_ns = secs * 1000000000ull + nanos;
     return true;
 }
@@ -109,41 +104,24 @@ inline bool parse_timestamp_ns(const char* begin, const char* end, uint64_t& out
 /// Parse a signed integer in [begin, end). Rejects empty / non-numeric.
 inline bool parse_int64(const char* begin, const char* end, int64_t& out) {
     if (begin == end) return false;
-    bool neg = false;
-    if (*begin == '-') {
-        neg = true;
+    if (*begin == '+') {
         ++begin;
-    } else if (*begin == '+') {
-        ++begin;
+        if (begin == end || *begin < '0' || *begin > '9') return false;
     }
-    if (begin == end) return false;
-    uint64_t v = 0;
-    for (const char* p = begin; p != end; ++p) {
-        if (*p < '0' || *p > '9') return false;
-        if (v > (UINT64_MAX - 9) / 10) return false;
-        v = v * 10 + static_cast<uint64_t>(*p - '0');
-        if (v > 9223372036854775807ull) return false;  // int64 overflow
-    }
-    out = neg ? -static_cast<int64_t>(v) : static_cast<int64_t>(v);
-    return true;
+    const auto result = std::from_chars(begin, end, out);
+    return result.ec == std::errc{} && result.ptr == end;
 }
 
-/// Parse an unsigned integer in [begin, end).
 inline bool parse_uint64(const char* begin, const char* end, uint64_t& out) {
-    if (begin == end) return false;
-    uint64_t v = 0;
-    for (const char* p = begin; p != end; ++p) {
-        if (*p < '0' || *p > '9') return false;
-        if (v > (UINT64_MAX - 9) / 10) return false;
-        v = v * 10 + static_cast<uint64_t>(*p - '0');
-    }
-    out = v;
-    return true;
+    const auto result = std::from_chars(begin, end, out);
+    return result.ec == std::errc{} && result.ptr == end;
 }
 
-/// LOBSTER's "dummy price" marker: -9999999999 means the price field is
-/// not meaningful for this event (documented in the provider FAQ).
-inline bool is_dummy_price(int64_t price) { return price == -9999999999ll; }
+constexpr int64_t kEmptyAsk = 9999999999LL;
+constexpr int64_t kEmptyBid = -kEmptyAsk;
+inline bool is_dummy_price(int64_t price) {
+    return price == kEmptyBid || price == kEmptyAsk;
+}
 
 /// Streaming message-file reader: one row per next() call. Keeps the file
 /// in memory (samples are small); a mmap variant is a documented future
@@ -183,9 +161,9 @@ class MessageReader {
             while (pos_ < data_.size() && data_[pos_] != '\n') ++pos_;
             const char* ls = data_.data() + line_start;
             const char* le = data_.data() + pos_;
-            if (pos_ < data_.size()) ++pos_;         // consume '\n'
-            if (le > ls && le[-1] == '\r') --le;     // CRLF tolerated
-            if (ls == le) continue;                  // blank line
+            if (pos_ < data_.size()) ++pos_;      // consume '\n'
+            if (le > ls && le[-1] == '\r') --le;  // CRLF tolerated
+            if (ls == le) continue;               // blank line
             line_no = line_no_current_;
             if (!parse_row(ls, le, msg)) {
                 error = "malformed message row at line " + std::to_string(line_no_current_);
@@ -201,6 +179,7 @@ class MessageReader {
 
     /// The raw bytes (for cheap pre-counts by callers).
     const std::vector<char>& raw() const { return data_; }
+    void rewind() { pos_ = line_no_current_ = rows_ = 0; }
 
    private:
     static bool split6(const char* ls, const char* le, const char* fields[6], const char* field_ends[6]) {
@@ -212,8 +191,8 @@ class MessageReader {
                 fields[nf] = start;
                 field_ends[nf] = p;
                 ++nf;
-                start = p + 1;
                 if (p == le) break;
+                start = p + 1;
             }
         }
         return nf == 6;
@@ -230,7 +209,7 @@ class MessageReader {
         msg.event_type = static_cast<int>(s);
         if (!parse_uint64(f[2], fe[2], u)) return false;
         msg.order_id = u;
-        if (!parse_uint64(f[3], fe[3], u)) return false;
+        if (!parse_uint64(f[3], fe[3], u) || u > UINT32_MAX) return false;
         msg.size = static_cast<uint32_t>(u);
         if (!parse_int64(f[4], fe[4], msg.price)) return false;
         if (!parse_int64(f[5], fe[5], s) || (s != 1 && s != -1)) return false;
@@ -305,6 +284,7 @@ class BookReader {
 
     size_t rows() const { return rows_; }
     size_t depth() const { return depth_; }
+    void rewind() { pos_ = line_no_current_ = rows_ = depth_ = 0; }
 
    private:
     bool parse_row(const char* ls, const char* le, BookRow& row) {
@@ -316,8 +296,8 @@ class BookReader {
             if (p == le || *p == ',') {
                 f.push_back(start);
                 fe.push_back(p);
-                start = p + 1;
                 if (p == le) break;
+                start = p + 1;
             }
         }
         if (f.empty() || f.size() % 4 != 0) return false;
@@ -330,6 +310,15 @@ class BookReader {
             if (!parse_uint64(f[4 * l + 1], fe[4 * l + 1], as)) return false;
             if (!parse_int64(f[4 * l + 2], fe[4 * l + 2], bp)) return false;
             if (!parse_uint64(f[4 * l + 3], fe[4 * l + 3], bs)) return false;
+            if ((as == 0 ? ap != kEmptyAsk : ap <= 0 || is_dummy_price(ap)) ||
+                (bs == 0 ? bp != kEmptyBid : bp <= 0 || is_dummy_price(bp)))
+                return false;
+            if (l > 0) {
+                const auto& prev = row.levels[l - 1];
+                if ((as && (!prev.ask_size || ap <= prev.ask_price)) ||
+                    (bs && (!prev.bid_size || bp >= prev.bid_price)))
+                    return false;
+            }
             row.levels[l] = BookRow::Level{ap, as, bp, bs};
         }
         ++rows_;

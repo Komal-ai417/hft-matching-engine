@@ -7,9 +7,9 @@
   approximate it silently, or skip it loudly. The two failure modes are
   symmetric: a silent approximation makes the replay "work" while testing
   something that never existed; a silent skip hides coverage gaps.
-- **Decision:** One rule — **an event is translated only when the
-  translation is exact; everything else is skipped and counted, with the
-  reason printed in the tool's summary.**
+- **Decision** — Translate submissions and mapped deletions directly.
+  Label synthetic takers and count all omitted events. Skip deletions and
+  executions of IDs for which no submission has been seen.
   - Type 1 (submission) → exact limit add.
   - Type 3 (deletion) → exact cancel by id.
   - Type 4 (visible execution) → a *derived, clearly labelled* synthetic
@@ -20,7 +20,7 @@
   - Type 2 (priority-preserving reduce) → **skipped**: the engine has no
     `reduce_order`; cancel+re-add loses time priority and would falsify
     the trace it claims to replay.
-  - Types 5/6/7 (hidden, halt, other) → skipped; hidden liquidity is
+  - Types 5/6/7 (hidden execution, cross trade, trading halt) → skipped; hidden liquidity is
     outside the visible-book model by definition.
 - **Consequences:**
   - The differential verdict is precise about what it proves: engine and

@@ -11,11 +11,12 @@ validation on real NASDAQ order flow (LOBSTER).**
 The engine is built for deterministic sub-microsecond order handling: a
 fixed-capacity memory pool, intrusive doubly-linked FIFO price levels, a
 flat price-level array with a two-level bitset best-price index, and
-compile-time layout contracts. Correctness is enforced by 215 GoogleTest
-cases (Audit flavor), seven-geometry differential fuzzing against a
-standard-library oracle, mutation testing, and a three-layer historical
-replay validation — 1,332,753 commands replayed from LOBSTER message
-streams through two independent books with full parity.
+compile-time layout contracts. Tests include differential fuzzing across seven
+book geometries, mutation testing and historical replay. The engine and
+reference agreed on **1,332,753 translated commands** from four LOBSTER
+samples. An independent snapshot check found **5 exact matches in
+1,427,293 rows**. See [historical validation](docs/6_Data_And_Validation.md)
+for the effects of limited depth and missing initial orders.
 
 ## System Architecture
 
@@ -61,34 +62,23 @@ validation split (ADR-0003) and the replay translation policy (ADR-0004).
 
 ## Performance Snapshot
 
-Two kinds of numbers, both reproducible — historical LOBSTER replay
-throughput measured by `hft_replay bench` with phase separation and
-correct denominators, and synthetic scenarios from Google Benchmark.
-Benchmark inputs are themselves verified untimed (`hft_bench_verify`) so
-a "sweep" that never traded cannot reach a table.
-
 ### Historical replay throughput
 
-| Dataset | Events | Parse | Engine (predecoded) | End-to-end | vs StdOrderBook |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| AAPL 2012-06-21 L5 | 301,587 | 11.1 M ev/s | 13.3 M cmds/s | 6.3 M ev/s | 1.7× |
-| MSFT 2012-06-21 L5 | 595,800 | 13.8 M ev/s | 15.4 M cmds/s | 7.4 M ev/s | 1.5× |
-
-The reference column is the `StdOrderBook` oracle driven with the
-identical command stream on the same machine — a same-driver comparison,
-not a cross-project leaderboard. Soak throughput (mixed ops with
-`validate_book()` every 4M commands): 26.1 M ops/s.
+`hft_replay bench` reports message parsing, ranked snapshot comparison,
+predecoded engine and reference commands, and a timed end-to-end pass
+through parsing, translation and matching. Both books use the same fill
+counter. File I/O and book construction are excluded. The historical
+replay [commands below](#historical-lobster-checks) regenerate the measurements
+on your hardware. Record compiler, build flags and system load with any
+published rates. The previous timings used a different workload and
+combined separate medians.
 
 ### Synthetic scenarios (Google Benchmark)
 
-The nine original scenarios plus six newer families run in
-`-DHFT_BUILD_BENCHMARK=ON` builds (`./hft_bench`), each against BOTH the
-engine and the `StdOrderBook` baseline. Numbers from the original
-development environment (MSVC `-O2`, Windows, 12-core) are preserved in
-[docs/5_Test_Infrastructure.md](docs/5_Test_Infrastructure.md); they are
-kept out of this section because this repository's Linux/GCC tooling
-cannot re-measure that configuration — every figure above is one this
-repo's own tools regenerate. Example engine output on the dev machine:
+Build `hft_bench` with `-DHFT_BUILD_BENCHMARK=ON` in Release.
+`hft_bench_verify all` checks representative synthetic scenarios separately.
+See [the test infrastructure guide](docs/5_Test_Infrastructure.md).
+These examples come from the original Windows development machine.
 
 ```text
 [1] Pure Insertion: 1000000 passive sell orders...   Avg latency: 6.5 ns/op
@@ -97,37 +87,19 @@ repo's own tools regenerate. Example engine output on the dev machine:
 [4] Mixed Workload: 1000000 ops...                   Avg latency: 12.5 ns/op
 ```
 
-### Benchmark Environment (this README's replay numbers)
-
-| Component | Value |
-| --- | --- |
-| Machine | sandboxed container, 2 vCPU |
-| Memory | 4 GB |
-| OS | Linux 5.10 (x86_64) |
-| Compiler | GCC 14.2.0 |
-| Build | Audit (`-O2 -g -DHFT_AUDIT_MODE`) |
-
 ## Testing & Verification
 
-* **215 GoogleTest cases** (Audit; 178 in Release where the
-  Debug-only instrumentation tests compile out) across the matching
-  contract matrix, edge cases, differential fuzzing, journal, memory
-  pool, zero-allocation and the LOBSTER feed adapter.
-* **Differential fuzzing**: seven adversarial book geometries, both
-  cancel entry points, adversarial ids; the seed wiring is verified
-  end-to-end (`HFT_FUZZ_SEED_BASE_ENV`) by comparing generated command
-  streams, not just RNG state.
-* **Mutation testing** (`scripts/mutation_test.sh`): six deliberate
-  matching-logic mutants, each detected by specific tests. The suite
-  originally missed the stale-bitset mutant — two regressions were added
-  and the gap closed.
-* **Historical validation**
-  ([docs/6_Data_And_Validation.md](docs/6_Data_And_Validation.md)):
-  controlled fixtures 4/4; snapshot reconstruction with categorized
-  mismatch accounting; **differential parity on 1,332,753 translated
-  historical commands** across four LOBSTER datasets.
-* Sanitizer (ASan/UBSan), Valgrind-memcheck, and static-analysis legs run
-  in CI (see `.github/workflows/ci.yml`).
+* **GoogleTest** covers matching, edge cases, journal, pool, allocation
+  checks and the LOBSTER adapter. Instrumentation tests depend on build type.
+* **Differential fuzzing** compares generated command streams under different
+  seeds and exercises both cancel entry points across seven book geometries.
+* **Mutation testing** runs a clean baseline before introducing six isolated
+  defects. Only a failed test assertion counts as a detection. Survivors,
+  build failures, timeouts and crashes fail the script.
+* **Historical validation** includes five fixtures and synthetic CSV and
+  reporting checks. All four historical samples passed differential
+  matching and failed snapshot reconstruction. [See the results](docs/6_Data_And_Validation.md).
+* CI also exercises sanitizers, Valgrind and static analysis.
 
 ## Build & Run
 
@@ -135,7 +107,8 @@ repo's own tools regenerate. Example engine output on the dev machine:
 
 * C++20 compiler (GCC 12+ / Clang 15+ / MSVC 19.30+)
 * CMake ≥ 3.14
-* For tests: GoogleTest (fetched automatically)
+* GoogleTest (fetched automatically)
+* Python 3.8+ for the CLI and dashboard checks, plus Bash on Unix for script tests
 
 ### Run the test suite
 
@@ -157,16 +130,26 @@ instrumentation compiled out).
 ./build-audit/hft_bench_verify all     # misleading-benchmark detector
 ```
 
-### Historical LOBSTER checks (need data/extracted — see data/README.md)
+### Historical LOBSTER checks
+
+Follow the [data guide](data/README.md) to populate `data/extracted`.
+The summary records the expected reconstruction mismatches. Run from the
+repository root.
 
 ```bash
 D=data/extracted/LOBSTER_SampleFile_AAPL_2012-06-21_5
-./build-audit/hft_replay differential $D/AAPL_2012-06-21_34200000_57600000_message_5.csv x
-./build-audit/hft_replay reconstruct  $D/AAPL_2012-06-21_34200000_57600000_message_5.csv \
-                                       $D/AAPL_2012-06-21_34200000_57600000_orderbook_5.csv
-./build-audit/hft_replay bench        $D/AAPL_2012-06-21_34200000_57600000_message_5.csv \
-                                       $D/AAPL_2012-06-21_34200000_57600000_orderbook_5.csv --runs 5
+M=$D/AAPL_2012-06-21_34200000_57600000_message_5.csv
+B=$D/AAPL_2012-06-21_34200000_57600000_orderbook_5.csv
+./build-audit/hft_replay manifest "$M" "$B"
+./build-audit/hft_replay differential "$M" x
+bash scripts/regen_summary.sh data/extracted
+./build-audit/hft_replay bench "$M" "$B" --runs 5 > results/bench_AAPL_L5.txt
+python3 scripts/dashboard.py --results results
+HFT_REPLAY=./build-audit/hft_replay bash scripts/replay_debug.sh "$M" --at 100
 ```
+
+For detailed snapshot diagnostics run `./build-audit/hft_replay reconstruct "$M" "$B"`.
+A mismatch returns 1. Add `--full` for one line per row.
 
 ### Capacity planning, soak, mutation testing
 
@@ -174,6 +157,7 @@ D=data/extracted/LOBSTER_SampleFile_AAPL_2012-06-21_5
 ./build-audit/hft_capacity --demo                       # footprints from THIS build's sizes
 ./build-audit/hft_capacity --verify 100000 100000 0 20000
 ./build-audit/hft_soak 20000000 4000000                 # long-run stress (invariants + RSS)
+bash scripts/fuzz.sh seeds 10 1000                    # ten successive seed windows
 bash scripts/mutation_test.sh quick                     # six mutants, disposable builds
 ```
 
@@ -226,15 +210,12 @@ API cannot drift from the API that compiles.
 Most limit order book projects stop at correctness against self-written
 test cases. This engine goes further in four specific ways:
 
-1. **Validation with teeth.** Differential fuzzing against an independent
-   oracle across seven book geometries; negative controls that sabotage
-   the harness and *must* fail; mutation testing that measurably closed a
-   coverage gap; benchmark-input verification so performance tables
-   cannot be built on rejected operations.
-2. **Real market data, honestly reported.** LOBSTER NASDAQ order flow is
-   replayed through two independent books (1.33M commands, full parity),
-   and snapshot reconstruction reports its mismatch categories and
-   coverage identities instead of a single silent percentage.
+1. **Regression checks.** Differential fuzzing compares two implementations.
+   Negative controls test the checker itself. Mutations cover FIFO, trade
+   price, stale IDs, price bitmaps, remainders and cancel results.
+2. **Real market data.** The replay tool separately reports per-command
+   agreement between two implementations and rank-by-rank agreement with
+   published snapshots.
 3. **Deterministic latency by construction.** Zero-allocation proof with
    a positive control; compile-time layout contracts; a fixed pool whose
    exhaustion is an observable, tested outcome; instrumentation that
@@ -259,12 +240,8 @@ test cases. This engine goes further in four specific ways:
    `validate_book()` exist only in Debug/Audit (`HFT_DEBUG_TOOLS`), so
    the Release binary carries none of it.
 
-Profiling on this sandbox uses gprof (`-pg`); `perf`/FlameGraph recipes
-for capable environments are in [scripts/perf.sh](scripts/perf.sh). The
-current gprof profile of the replay tool shows parsing and the
-reconstruction ledger dominating — the engine core is a minority
-consumer on real workloads. Deeper hardware analysis lives in
-[docs/1_Hardware_Sympathy_And_Profiling.md](docs/1_Hardware_Sympathy_And_Profiling.md).
+Profiling recipes are in [scripts/perf.sh](scripts/perf.sh) and the
+[hardware and profiling guide](docs/1_Hardware_Sympathy_And_Profiling.md).
 
 ## Data & Validation
 
@@ -275,8 +252,8 @@ gives the exact download commands, the SHA-256 manifest and the pairing
 rules. [docs/6_Data_And_Validation.md](docs/6_Data_And_Validation.md)
 documents the three checks, their verdicts on all four datasets, and the
 known limitations of full-book reconstruction from a filtered message
-stream (cold start, hidden executions, top-N visibility) — each effect
-counted separately rather than folded into one number.
+stream. The counters distinguish wrong prices from quantity differences
+at equal prices.
 
 ## Architectural Isolation (Production Environments)
 

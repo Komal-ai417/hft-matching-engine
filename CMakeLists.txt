@@ -233,6 +233,15 @@ target_include_directories(hft_sim PRIVATE tests)
 add_executable(hft_replay tools/hft_replay.cpp src/OrderBook.cpp)
 target_include_directories(hft_replay PRIVATE tests)
 add_test(NAME hft_replay_fixtures COMMAND hft_replay fixtures)
+find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME hft_replay_cli
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_replay.py" "$<TARGET_FILE:hft_replay>")
+    if(UNIX)
+        add_test(NAME hft_replay_reporting
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_reporting.py" "$<TARGET_FILE:hft_replay>")
+    endif()
+endif()
 
 # Memory-capacity calculator (uses THIS build's sizeof/alignof; --verify
 # compares the estimate against measured post-touch RSS).

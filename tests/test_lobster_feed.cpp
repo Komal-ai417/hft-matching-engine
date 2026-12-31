@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "LobsterFeed.h"
@@ -24,6 +25,12 @@ using namespace hft;
 using namespace hft::lobster;
 
 namespace {
+// Both pointers must refer to the same array, even without literal merging.
+template<class Fn, class T>
+bool parse_text(Fn parse, std::string_view text, T& value) {
+    return parse(text.data(), text.data() + text.size(), value);
+}
+
 // Write content to a temp file and return its path.
 std::string write_temp(const std::string& name, const std::string& content) {
     const std::string path = ::testing::TempDir() + name;
@@ -38,42 +45,47 @@ std::string write_temp(const std::string& name, const std::string& content) {
 // ── Timestamp parsing: integer arithmetic, no floating point ─────────────
 TEST(LobsterTimestamp, DecimalToNanosecondsExact) {
     uint64_t ns = 0;
-    ASSERT_TRUE(parse_timestamp_ns("34200.004241176", "34200.004241176" + 15, ns));
+    ASSERT_TRUE(parse_text(parse_timestamp_ns, "34200.004241176", ns));
     // 34200 s * 1e9 + 4241176 ns (9 fractional digits exactly).
     EXPECT_EQ(ns, 34200ull * 1000000000ull + 4241176ull);
     // Shorter fractions scale up correctly (no float rounding):
-    ASSERT_TRUE(parse_timestamp_ns("34200.5", "34200.5" + 7, ns));
+    ASSERT_TRUE(parse_text(parse_timestamp_ns, "34200.5", ns));
     EXPECT_EQ(ns, 34200ull * 1000000000ull + 500000000ull);
     // Longer fractions truncate at nanosecond precision:
-    ASSERT_TRUE(parse_timestamp_ns("1.1234567899", "1.1234567899" + 12, ns));
+    ASSERT_TRUE(parse_text(parse_timestamp_ns, "1.1234567899", ns));
     EXPECT_EQ(ns, 1000000000ull + 123456789ull);
     // No fraction:
-    ASSERT_TRUE(parse_timestamp_ns("5", "5" + 1, ns));
+    ASSERT_TRUE(parse_text(parse_timestamp_ns, "5", ns));
     EXPECT_EQ(ns, 5000000000ull);
 }
 
 TEST(LobsterTimestamp, MalformedRejected) {
     uint64_t ns = 0;
-    EXPECT_FALSE(parse_timestamp_ns("", "", ns));
-    EXPECT_FALSE(parse_timestamp_ns("abc", "abc" + 3, ns));
-    EXPECT_FALSE(parse_timestamp_ns("1.", "1." + 2, ns));
-    EXPECT_FALSE(parse_timestamp_ns("1.2x", "1.2x" + 4, ns));
-    EXPECT_FALSE(parse_timestamp_ns("-1.0", "-1.0" + 4, ns));  // negative time invalid
+    EXPECT_FALSE(parse_text(parse_timestamp_ns, "", ns));
+    EXPECT_FALSE(parse_text(parse_timestamp_ns, "abc", ns));
+    EXPECT_FALSE(parse_text(parse_timestamp_ns, "1.123456789x", ns));
+    EXPECT_FALSE(parse_text(parse_timestamp_ns, "18446744073.709551616", ns));
+    EXPECT_FALSE(parse_text(parse_timestamp_ns, "1.", ns));
+    EXPECT_FALSE(parse_text(parse_timestamp_ns, "1.2x", ns));
+    EXPECT_FALSE(parse_text(parse_timestamp_ns, "-1.0", ns));  // negative time invalid
 }
 
 // ── Signed/unsigned integer parsing ───────────────────────────────────────
 TEST(LobsterNumbers, Int64AndUint64Bounds) {
     int64_t v = 0;
-    EXPECT_TRUE(parse_int64("-9999999999", "-9999999999" + 11, v));
+    EXPECT_TRUE(parse_text(parse_int64, "-9999999999", v));
     EXPECT_EQ(v, -9999999999ll);  // the documented dummy price
-    EXPECT_TRUE(parse_int64("5859400", "5859400" + 7, v));
+    EXPECT_TRUE(parse_text(parse_int64, "5859400", v));
     EXPECT_EQ(v, 5859400);
-    EXPECT_FALSE(parse_int64("", "" + 0, v));
-    EXPECT_FALSE(parse_int64("12a3", "12a3" + 4, v));
+    EXPECT_FALSE(parse_text(parse_int64, "", v));
+    EXPECT_FALSE(parse_text(parse_int64, "12a3", v));
     uint64_t u = 0;
-    EXPECT_TRUE(parse_uint64("0", "0" + 1, u));
+    EXPECT_TRUE(parse_text(parse_uint64, "0", u));
     EXPECT_EQ(u, 0u);
-    EXPECT_FALSE(parse_uint64("-5", "-5" + 2, u));
+    EXPECT_TRUE(parse_text(parse_uint64, "18446744073709551615", u));
+    EXPECT_EQ(u, UINT64_MAX);
+    EXPECT_FALSE(parse_text(parse_uint64, "18446744073709551616", u));
+    EXPECT_FALSE(parse_text(parse_uint64, "-5", u));
 }
 
 // ── Message rows: the good, the malformed, the padded ────────────────────
@@ -245,14 +257,13 @@ TEST(LobsterLedger, HandCalculatedReconstruction) {
     EXPECT_EQ(L.asks[0].first, 42u);
 }
 
-// ── The replay tool's CLI fixtures (drives the real binary) ───────────────
-TEST(LobsterReplayTool, FixturesCommandPasses) {
-    // The fixture check is a CTest entry; drive it here too so a regression
-    // in the tool surfaces in the gtest run (the tool exits 0 on PASS).
-    const int rc = std::system("hft_replay fixtures > /dev/null 2>&1");
-    // The binary lives in the build dir; PATH may not have it. Fall back
-    // gracefully: if the binary is not found, the dedicated CTest entry
-    // covers it (this gtest leg is best-effort).
-    if (rc != 0 && std::system("command -v hft_replay > /dev/null") != 0) GTEST_SKIP() << "hft_replay not on PATH";
-    EXPECT_EQ(rc, 0) << "hft_replay fixtures reported a failure";
+TEST(LobsterMessageReader, RejectsOversizedQuantity) {
+    const std::string text = "34200,1,41,4294967297,101,-1\n";
+    MessageReader reader(std::vector<char>(text.begin(), text.end()));
+    Message msg;
+    std::string error;
+    size_t line = 0;
+    EXPECT_FALSE(reader.next(msg, error, line));
+    EXPECT_EQ(line, 1u);
+    EXPECT_FALSE(error.empty());
 }

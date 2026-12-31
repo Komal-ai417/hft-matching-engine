@@ -14,6 +14,7 @@
 //                # construct the book, touch pages, read VmRSS, compare
 // ============================================================================
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,8 +35,7 @@ struct Component {
 
 /// Estimated footprint of one OrderBook (all components, both build
 /// flavors; Debug/Audit extras included when HFT_DEBUG_TOOLS).
-std::vector<Component> components_for(size_t max_order_id, size_t max_active_orders, Price min_price,
-                                      Price max_price) {
+std::vector<Component> components_for(size_t max_order_id, size_t max_active_orders, Price min_price, Price max_price) {
     std::vector<Component> c;
     const size_t price_range = static_cast<size_t>(max_price) - static_cast<size_t>(min_price) + 1;
     const size_t bitset_words = (price_range + 63) / 64;
@@ -73,7 +73,11 @@ size_t total_bytes(const std::vector<Component>& cs) {
 }
 
 /// Parse a size_t or fail.
-bool parse_size(const char* s, size_t& out) { return std::sscanf(s, "%zu", &out) == 1; }
+bool parse_size(const char* s, size_t& out) {
+    const auto* end = s + std::strlen(s);
+    const auto parsed = std::from_chars(s, end, out);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
 
 /// Read current VmRSS in bytes from /proc/self/status (0 on failure).
 size_t current_rss() {
@@ -91,7 +95,9 @@ size_t current_rss() {
     return kb * 1024;
 }
 
-int run_estimate(size_t max_id, size_t pool, Price min_p, Price max_p) {
+int run_verify(size_t max_id, size_t pool, Price min_p, Price max_p);
+
+int run_estimate(size_t max_id, size_t pool, Price min_p, Price max_p, bool verify = false) {
     // Mirror the engine's construction-time arithmetic checks BEFORE
     // estimating (never recommend a book the engine would abort on).
     if (min_p > max_p) {
@@ -108,14 +114,14 @@ int run_estimate(size_t max_id, size_t pool, Price min_p, Price max_p) {
     }
     const size_t price_range = static_cast<size_t>(max_p) - static_cast<size_t>(min_p) + 1;
     if (price_range > (size_t{1} << 26)) {
-        std::fprintf(stderr, "hft_capacity: price range %zu ticks exceeds the engine sanity cap (2^26)\n",
-                     price_range);
+        std::fprintf(stderr, "hft_capacity: price range %zu ticks exceeds the engine sanity cap (2^26)\n", price_range);
         return 1;
     }
+    if (verify) return run_verify(max_id, pool, min_p, max_p);
     const auto cs = components_for(max_id, pool, min_p, max_p);
     std::printf("OrderBook capacity estimate (build: %s, sizeof(Order)=%zu, sizeof(PriceLevel)=%zu):\n",
                 HFT_DEBUG_TOOLS ? "Debug/Audit (instrumented)" : "Release", sizeof(Order), sizeof(PriceLevel));
-    std::printf("  %-28s %14zu bytes  (%.2f MiB)  %s\n", "component", 0, 0.0, "");
+    std::printf("  %-28s %14zu bytes  (%.2f MiB)  %s\n", "component", size_t{0}, 0.0, "");
     size_t total = 0;
     for (const auto& c : cs) {
         std::printf("  %-28s %14zu bytes  (%8.2f MiB)  %s\n", c.name.c_str(), c.bytes,
@@ -125,8 +131,9 @@ int run_estimate(size_t max_id, size_t pool, Price min_p, Price max_p) {
     std::printf("  %-28s %14zu bytes  (%8.2f MiB)\n", "TOTAL (engine structures)", total,
                 static_cast<double>(total) / (1024.0 * 1024.0));
     std::printf("\nnotes:\n");
-    std::printf("  - the id index is sized by max_order_id EVEN IF FEW ORDERS ARE EVER ACTIVE: a sparse id\n"
-                "    range (e.g. external ids up to 1e9) costs 4 GB of index regardless of live count.\n");
+    std::printf(
+        "  - the id index is sized by max_order_id EVEN IF FEW ORDERS ARE EVER ACTIVE: a sparse id\n"
+        "    range (e.g. external ids up to 1e9) costs 4 GB of index regardless of live count.\n");
     std::printf("  - price arrays scale with (max_price - min_price), not with occupied levels.\n");
     std::printf("  - pool capacity bounds RESTING orders; takers that fully fill never take a slot.\n");
     return 0;
@@ -147,7 +154,8 @@ int run_verify(size_t max_id, size_t pool, Price min_p, Price max_p) {
         (void)ob.price_level_count(Side::Sell);
         const size_t rss_after = current_rss();
         const double est_mib = static_cast<double>(estimate) / (1024.0 * 1024.0);
-        const double rss_delta_mib = static_cast<double>(rss_after - rss_before) / (1024.0 * 1024.0);
+        const double rss_delta_mib =
+            static_cast<double>(rss_after > rss_before ? rss_after - rss_before : 0) / (1024.0 * 1024.0);
         std::printf("estimate %zu bytes (%.2f MiB); measured RSS delta %zu bytes (%.2f MiB)\n", estimate, est_mib,
                     rss_after > rss_before ? rss_after - rss_before : 0, rss_delta_mib);
         // Verdict: the delta should be within ~2x of the estimate (vector
@@ -198,7 +206,7 @@ int main(int argc, char** argv) {
         verify = true;
         base = 2;
     }
-    if (argc < base + 4) {
+    if (argc != base + 4) {
         std::fprintf(stderr,
                      "usage: hft_capacity [--verify] <max_order_id> <max_active_orders> <min_price> <max_price>\n"
                      "       hft_capacity --demo\n");
@@ -210,6 +218,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "hft_capacity: non-numeric argument\n");
         return 2;
     }
-    return verify ? run_verify(max_id, pool, static_cast<Price>(min_p), static_cast<Price>(max_p))
-                  : run_estimate(max_id, pool, static_cast<Price>(min_p), static_cast<Price>(max_p));
+    if (min_p > UINT32_MAX || max_p > UINT32_MAX || pool > detail::kMaxPoolCapacity) {
+        std::fprintf(stderr, "hft_capacity: price or pool size out of range\n");
+        return 2;
+    }
+    return run_estimate(max_id, pool, static_cast<Price>(min_p), static_cast<Price>(max_p), verify);
 }

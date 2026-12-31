@@ -122,9 +122,9 @@ TEST(FuzzDecoder, DriverLoopCapAndRecordExhaustion) {
         ++executed;
         if (executed == 512) dec.mark_cap();
     }
-    EXPECT_EQ(executed, 512u);   // the cap stops execution at 512
-    EXPECT_TRUE(dec.at_cap());   // ... and the cap is observable
-    EXPECT_TRUE(dec.done());     // done() honors the cap (old: false)
+    EXPECT_EQ(executed, 512u);       // the cap stops execution at 512
+    EXPECT_TRUE(dec.at_cap());       // ... and the cap is observable
+    EXPECT_TRUE(dec.done());         // done() honors the cap (old: false)
     EXPECT_EQ(dec.decoded(), 512u);  // ... and counts the 512 executed commands
     // The 513th complete record is still IN the input: without the cap the
     // decoder would yield it — the distinction between "513 complete

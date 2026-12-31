@@ -170,6 +170,8 @@ std::string apply_and_compare(OrderBook& e, StdOrderBook& r, const Cmd& c, Trade
             er = e.add_order(c.id, OrderType::Cancel, c.price, c.qty, c.side, et.cb(), &ef);
             rr = r.add_order(c.id, OrderType::Cancel, c.price, c.qty, c.side, rt.cb(), &rf);
             break;
+        default:
+            return "invalid command kind";
     }
     if (er != rr)
         return "op " + std::to_string(op) + ": reason " + std::to_string(static_cast<int>(er)) + " vs " +

@@ -5,7 +5,7 @@
 // hft_replay.cpp — historical-market-data replay and validation for the
 // hft engine. Three independent checks over LOBSTER sample pairs:
 //
-//   reconstruct (default) : apply message events to a visible-order LEDGER
+//   reconstruct : apply message events to a visible-order LEDGER
 //       keyed by external order id; after each event, compare the ledger's
 //       visible depth against the paired orderbook snapshot row. This is
 //       "did we understand the feed", NOT engine matching.
@@ -18,20 +18,19 @@
 //
 // Usage:
 //   hft_replay reconstruct <message.csv> <orderbook.csv> [--full]
-//   hft_replay differential <message.csv> <orderbook.csv> [--limit N]
+//   hft_replay differential <message.csv> <orderbook.csv> [--limit N] [--trace]
+//   hft_replay bench <message.csv> <orderbook.csv> [--runs N]
 //   hft_replay fixtures
 //   hft_replay manifest <message.csv> <orderbook.csv>
 //
-// Exit code: 0 = all compared rows matched with nonzero coverage; 1 =
-// mismatch, malformed input, or zero comparisons (strict mode). `--full`
-// reports row-by-row category counts; without it, only the summary and
-// the first divergence are printed.
+// Exit 1 for invalid data, a failed check or zero command coverage.
+// Invalid CLI options return 2. --full prints each reconstruction result.
 // ============================================================================
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -39,644 +38,370 @@
 #include <vector>
 
 #include "../src/OrderBook.h"
-#include "LobsterFeed.h"
 #include "../tests/StdOrderBook.h"
+#include "LobsterFeed.h"
 
 using namespace hft;
 using namespace hft::lobster;
 
 namespace {
 
-// ─────────────────────────────────────────────────────────────────────────
-// The visible-order ledger: reconstruction state keyed by EXTERNAL order
-// id (Mercury's model, implemented independently). This is deliberately
-// NOT the engine — it answers "do the events explain the snapshots".
-// ─────────────────────────────────────────────────────────────────────────
-struct LedgerOrder {
-    int64_t price;
-    uint64_t remaining;
-    int direction;  // +1 bid, -1 ask
-    uint64_t seq;   // arrival order (FIFO within price)
-};
-
-class Ledger {
-   public:
-    void submit(const Message& m, uint64_t seq) {
-        orders_[m.order_id] = LedgerOrder{m.price, m.size, m.direction, seq};
-    }
-    /// Type 2: reduce remaining size in place (priority preserved).
-    /// Returns true if the id was known.
-    bool reduce(const Message& m) {
-        auto it = orders_.find(m.order_id);
-        if (it == orders_.end()) return false;
-        if (m.size >= it->second.remaining) {
-            orders_.erase(it);
-        } else {
-            it->second.remaining -= m.size;
-        }
-        return true;
-    }
-    /// Type 3: delete the whole remaining order.
-    bool remove(const Message& m) { return orders_.erase(m.order_id) > 0; }
-    /// Type 4: execute `size` against the resting order.
-    bool execute(const Message& m) {
-        auto it = orders_.find(m.order_id);
-        if (it == orders_.end()) return false;
-        if (m.size >= it->second.remaining) {
-            orders_.erase(it);
-        } else {
-            it->second.remaining -= m.size;
-        }
-        return true;
-    }
-    bool has(uint64_t id) const { return orders_.count(id) > 0; }
-
-    /// Visible ask depth at a price (size of resting asks with direction -1).
-    uint64_t ask_size(int64_t price) const {
-        uint64_t s = 0;
-        for (const auto& kv : orders_)
-            if (kv.second.direction == -1 && kv.second.price == price) s += kv.second.remaining;
-        return s;
-    }
-    /// Visible bid depth at a price.
-    uint64_t bid_size(int64_t price) const {
-        uint64_t s = 0;
-        for (const auto& kv : orders_)
-            if (kv.second.direction == 1 && kv.second.price == price) s += kv.second.remaining;
-        return s;
-    }
-    /// Ordered occupied ask prices (ascending), up to depth d.
-    std::vector<std::pair<int64_t, uint64_t>> ask_depth(size_t d) const {
-        std::map<int64_t, uint64_t> agg;
-        for (const auto& kv : orders_)
-            if (kv.second.direction == -1) agg[kv.second.price] += kv.second.remaining;
-        return {agg.begin(), d < agg.size() ? std::next(agg.begin(), static_cast<long>(d)) : agg.end()};
-    }
-    /// Ordered occupied bid prices (descending), up to depth d.
-    std::vector<std::pair<int64_t, uint64_t>> bid_depth(size_t d) const {
-        std::map<int64_t, uint64_t, std::greater<int64_t>> agg;
-        for (const auto& kv : orders_)
-            if (kv.second.direction == 1) agg[kv.second.price] += kv.second.remaining;
-        return {agg.begin(), d < agg.size() ? std::next(agg.begin(), static_cast<long>(d)) : agg.end()};
-    }
-    size_t live_orders() const { return orders_.size(); }
-
-   private:
-    std::unordered_map<uint64_t, LedgerOrder> orders_;
-};
-
-// ─────────────────────────────────────────────────────────────────────────
-// Reconstruction check
-// ─────────────────────────────────────────────────────────────────────────
-int run_one_step(const std::string& msg_path, const std::string& book_path);  // diagnostic (defined below)
-
-struct ReconStats {
-    size_t total = 0;        // message rows parsed
-    size_t compared = 0;     // rows where at least one level was compared
-    size_t matched = 0;      // rows where every compared level agreed
-    size_t mismatched = 0;   // rows with >= 1 level disagreement
-    // Unverifiable rows, by reason (rows can count once per reason class):
-    size_t untracked_ref = 0;  // event referenced an unknown external id
-    size_t unsupported = 0;    // event types 5/6/7 (hidden/halt/other)
-    size_t no_snapshot = 0;    // snapshot stream ended early (should not happen)
-    size_t first_mismatch_row = 0;
-    std::string first_mismatch_desc;
-    size_t by_type[8] = {0};  // message-type histogram
-    // Mismatch reasons (first divergent level of each mismatched row):
-    size_t miss_liquidity = 0;    // ledger < snapshot at that level (never-seen pre-window liquidity)
-    size_t excess_liquidity = 0;  // ledger > snapshot at that level (consume we could not apply)
-    // Agreement over time (quartiles of the row range):
-    size_t q_compared[4] = {0, 0, 0, 0};
-    size_t q_matched[4] = {0, 0, 0, 0};
-};
-
-/// One-step diagnostic (CLEARLY LABELLED — a diagnostic, never a
-/// substitute for the long-run reconstruction): seed the visible state
-/// from snapshot k-1, apply event k, compare against snapshot k. This
-/// isolates event-application semantics from cold-start contamination.
-/// Events whose price lies outside the snapshot's visible levels are
-/// counted as beyond-depth. Mismatches confined to prices that were NOT
-/// visible in snapshot k-1 (rank > depth orders revealed by the shift)
-/// are counted as `revealed` — unverifiable at this depth, not
-/// application errors.
-struct OneStepStats {
-    size_t checked = 0;
-    size_t consistent = 0;
-    size_t inconsistent = 0;
-    size_t beyond_depth = 0;
-    size_t revealed = 0;
-    size_t first_bad_row = 0;
-    std::string first_bad_desc;
-};
-
-int run_reconstruct(const std::string& msg_path, const std::string& book_path, bool full) {
-    MessageReader msgs;
-    BookReader snaps;
+// Decode the requested prefix once. A parse error is never a clean EOF.
+bool read_messages(MessageReader& reader, std::vector<Message>& out, size_t limit = 0) {
+    reader.rewind();
+    out.clear();
+    Message msg;
     std::string err;
-    if (!MessageReader::load(msg_path, msgs, err) || !BookReader::load(book_path, snaps, err)) {
-        std::fprintf(stderr, "hft_replay: %s\n", err.c_str());
-        return 1;
+    size_t line = 0;
+    while ((!limit || out.size() < limit) && reader.next(msg, err, line)) {
+        if (msg.event_type <= 4 && (msg.price <= 0 || msg.price >= UINT32_MAX || !msg.size || !msg.order_id)) {
+            std::fprintf(stderr, "invalid visible message at line %zu\n", line);
+            return false;
+        }
+        out.push_back(msg);
     }
-    // Pre-count message rows for the quartile buckets (cheap: a byte scan
-    // of the already-loaded buffer).
-    const size_t total_hint = std::count(msgs.raw().begin(), msgs.raw().end(), '\n');
-    Ledger ledger;
-    ReconStats st;
-    Message m;
+    if (!err.empty() || out.empty()) {
+        std::fprintf(stderr, "hft_replay: %s\n", err.empty() ? "empty message file" : err.c_str());
+        return false;
+    }
+    return true;
+}
+
+// One physical parse per row and one final EOF check. The callbacks for
+// manifest, validation and benchmarking share the same pairing policy.
+template<class Visitor>
+bool paired_rows(BookReader& reader, const std::vector<Message>& msgs, Visitor visit) {
+    reader.rewind();
+    std::string err;
+    size_t line = 0;
     BookRow row;
-    std::string merr;
-    size_t mline = 0, bline = 0;
-    bool snap_ok = true;
-    uint64_t seq = 0;
-
-    while (msgs.next(m, merr, mline)) {
-        ++st.total;
-        st.by_type[static_cast<size_t>(m.event_type)]++;
-        // Apply the event to the ledger per its documented semantics.
-        bool tracked = true;
-        switch (m.event_type) {
-            case 1:
-                ledger.submit(m, seq++);
-                break;
-            case 2:
-                tracked = ledger.reduce(m);
-                break;
-            case 3:
-                tracked = ledger.remove(m);
-                break;
-            case 4:
-                tracked = ledger.execute(m);
-                break;
-            case 5:
-            case 6:
-            case 7:
-                st.unsupported++;
-                break;
-            default:
-                break;
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        if (!reader.next(row, err, line)) {
+            if (err.empty()) err = "missing snapshot for message " + std::to_string(i + 1);
+            std::fprintf(stderr, "hft_replay: %s\n", err.c_str());
+            return false;
         }
-        if (!tracked) st.untracked_ref++;
-
-        // Compare with snapshot k AFTER applying event k.
-        BookRow snap;
-        if (snap_ok && snaps.next(snap, merr, bline)) {
-            ++st.compared;
-            const size_t quartile = std::min<size_t>(3, (st.total - 1) * 4 / (total_hint ? total_hint : 1));
-            st.q_compared[quartile]++;
-            // Compare both sides at every requested rank.
-            std::string why;
-            bool row_ok = true;
-            bool ledger_short = false, ledger_long = false;
-            for (size_t l = 0; l < snap.levels.size(); ++l) {
-                const auto& lv = snap.levels[l];
-                const uint64_t ledger_ask = ledger.ask_size(lv.ask_price);
-                if (ledger_ask != lv.ask_size) {
-                    row_ok = false;
-                    ledger_short |= ledger_ask < lv.ask_size;
-                    ledger_long |= ledger_ask > lv.ask_size;
-                    why += " rank " + std::to_string(l + 1) + " ask@" + std::to_string(lv.ask_price) + ": ledger " +
-                           std::to_string(ledger_ask) + " vs snapshot " + std::to_string(lv.ask_size) + ";";
-                }
-                const uint64_t ledger_bid = ledger.bid_size(lv.bid_price);
-                if (ledger_bid != lv.bid_size) {
-                    row_ok = false;
-                    ledger_short |= ledger_bid < lv.bid_size;
-                    ledger_long |= ledger_bid > lv.bid_size;
-                    why += " rank " + std::to_string(l + 1) + " bid@" + std::to_string(lv.bid_price) + ": ledger " +
-                           std::to_string(ledger_bid) + " vs snapshot " + std::to_string(lv.bid_size) + ";";
-                }
-            }
-            if (row_ok) {
-                ++st.matched;
-                st.q_matched[quartile]++;
-            } else {
-                ++st.mismatched;
-                if (ledger_short) ++st.miss_liquidity;
-                if (ledger_long) ++st.excess_liquidity;
-                if (st.first_mismatch_row == 0) {
-                    st.first_mismatch_row = st.total;
-                    st.first_mismatch_desc = why;
-                }
-            }
-        } else {
-            if (snap_ok) {
-                snap_ok = false;  // snapshot stream ended; remaining rows unverifiable
-            }
-            st.no_snapshot++;
-        }
+        visit(i, msgs[i], row);
     }
-    if (!merr.empty() && !msgs.next(m, merr, mline) && !merr.empty()) {
-        std::fprintf(stderr, "hft_replay: %s\n", merr.c_str());
-        return 1;
+    if (reader.next(row, err, line) || !err.empty()) {
+        std::fprintf(stderr, "hft_replay: %s\n", err.empty() ? "extra snapshot after final message" : err.c_str());
+        return false;
     }
-    // Both streams must end together (equal row counts for a valid pair).
-    BookRow extra;
-    if (snaps.next(extra, merr, bline)) {
-        std::fprintf(stderr, "hft_replay: orderbook file has more rows than the message file (unequal pair)\n");
-        return 1;
-    }
-
-    // ── Report ──
-    const size_t unverified = st.total - st.compared;
-    std::printf("=== LOBSTER reconstruction: %s ===\n", msg_path.c_str());
-    std::printf("rows: %zu total, %zu compared, %zu matched, %zu mismatched, %zu unverifiable\n", st.total, st.compared,
-                st.matched, st.mismatched, unverified);
-    std::printf("   (identity check: matched %zu + mismatched %zu = compared %zu; compared %zu + unverifiable %zu = "
-                "total %zu)\n",
-                st.matched, st.mismatched, st.compared, st.compared, unverified, st.total);
-    std::printf("unverifiable/untracked: %zu events referenced unknown order ids, %zu unsupported types (5/6/7), %zu "
-                "rows without snapshots\n",
-                st.untracked_ref, st.unsupported, st.no_snapshot);
-    std::printf("message mix: 1:%zu 2:%zu 3:%zu 4:%zu 5:%zu 6:%zu 7:%zu\n", st.by_type[1], st.by_type[2], st.by_type[3],
-                st.by_type[4], st.by_type[5], st.by_type[6], st.by_type[7]);
-    if (st.compared > 0) {
-        std::printf("snapshot agreement: %zu/%zu = %.2f%% (coverage %zu/%zu = %.2f%%)\n", st.matched, st.compared,
-                    100.0 * static_cast<double>(st.matched) / static_cast<double>(st.compared), st.compared, st.total,
-                    100.0 * static_cast<double>(st.compared) / static_cast<double>(st.total));
-    }
-    if (st.mismatched > 0) {
-        std::printf("mismatch reasons: %zu rows short liquidity at some level (pre-window orders), %zu rows long "
-                    "liquidity at some level (untracked consume/hidden)\n",
-                    st.miss_liquidity, st.excess_liquidity);
-        std::printf("agreement by quartile: Q1 %zu/%zu, Q2 %zu/%zu, Q3 %zu/%zu, Q4 %zu/%zu (cold start decays as "
-                    "pre-window orders leave the book)\n",
-                    st.q_matched[0], st.q_compared[0], st.q_matched[1], st.q_compared[1], st.q_matched[2],
-                    st.q_compared[2], st.q_matched[3], st.q_compared[3]);
-    }
-    if (st.first_mismatch_row != 0) {
-        std::printf("FIRST DIVERGENCE at row %zu: %s\n", st.first_mismatch_row, st.first_mismatch_desc.c_str());
-    }
-    // Known limitation (documented, from Mercury's data notes and our own
-    // runs): orders resting BEFORE the sample window opens are never
-    // submitted by any type-1 event, so early rows mismatch on their size
-    // until those pre-window orders are consumed/deleted.
-    if (st.mismatched > 0 && st.first_mismatch_row == 1) {
-        std::printf(
-            "note: a row-1 divergence is the expected cold-start effect — the sample window opens mid-book; orders "
-            "resting before the first message have no type-1 submission to seed the ledger. Coverage improves as "
-            "pre-window orders leave the book. See docs/6_Data_And_Validation.md.\n");
-    }
-    // Strict verdict: mismatch or zero comparisons => nonzero exit.
-    if (st.compared == 0) {
-        std::printf("VERDICT: BLOCKED (zero comparisons — empty input?)\n");
-        return 1;
-    }
-    const bool ok = st.matched + st.mismatched == st.compared && st.compared + unverified == st.total;
-    std::printf("VERDICT: %s (arithmetic %s)\n", st.mismatched == 0 ? "PASS" : "MISMATCH", ok ? "consistent" : "BROKEN");
-    if (st.mismatched != 0) {
-        // Diagnostic only (clearly labelled — it does not replace the
-        // long-run verdict above): the one-step check seeds the state
-        // from snapshot k-1 and applies only event k, isolating
-        // event-application semantics from the cold start.
-        run_one_step(msg_path, book_path);
-    }
-    return st.mismatched == 0 ? 0 : 1;
+    return true;
 }
 
-/// One-step diagnostic implementation (see OneStepStats).
-int run_one_step(const std::string& msg_path, const std::string& book_path) {
-    MessageReader msgs;
-    BookReader snaps;
-    std::string err;
-    if (!MessageReader::load(msg_path, msgs, err) || !BookReader::load(book_path, snaps, err)) {
-        return 1;
+using Levels = std::map<int64_t, uint64_t>;
+struct Depth {
+    Levels asks, bids;
+    Levels& side(int direction) { return direction == 1 ? bids : asks; }
+    void subtract(int direction, int64_t price, uint64_t amount) {
+        auto& levels = side(direction);
+        auto it = levels.find(price);
+        if (it->second == amount)
+            levels.erase(it);
+        else
+            it->second -= amount;
     }
-    OneStepStats os;
-    Message m;
-    BookRow prev_snap, snap;
-    std::string merr;
-    size_t line = 0;
-    bool have_prev = false;
-    while (msgs.next(m, merr, line) && snaps.next(snap, merr, line)) {
-        if (have_prev) {
-            // Seed: the ledger starts EMPTY each step; fill it from the
-            // previous snapshot's visible levels with synthetic ids
-            // (price-keyed aggregate per level — one synthetic order per
-            // side/level is enough for the arithmetic check).
-            Ledger seeded;
-            uint64_t seq = 0;
-            for (const auto& lv : prev_snap.levels) {
-                if (lv.ask_size > 0) {
-                    Message s{};
-                    s.event_type = 1;
-                    s.order_id = 1000000 + static_cast<uint64_t>(&lv - prev_snap.levels.data());
-                    s.size = static_cast<uint32_t>(lv.ask_size);
-                    s.price = lv.ask_price;
-                    s.direction = -1;
-                    seeded.submit(s, seq++);
-                }
-                if (lv.bid_size > 0) {
-                    Message s{};
-                    s.event_type = 1;
-                    s.order_id = 2000000 + static_cast<uint64_t>(&lv - prev_snap.levels.data());
-                    s.size = static_cast<uint32_t>(lv.bid_size);
-                    s.price = lv.bid_price;
-                    s.direction = 1;
-                    seeded.submit(s, seq++);
-                }
-            }
-            // Apply ONLY event k, then compare with snapshot k.
-            switch (m.event_type) {
-                case 1:
-                    seeded.submit(m, seq++);
-                    break;
-                case 2:
-                    (void)seeded.reduce(m);
-                    break;
-                case 3:
-                    (void)seeded.remove(m);
-                    break;
-                case 4:
-                    (void)seeded.execute(m);
-                    break;
-                default:
-                    break;  // 5/6/7: no visible-book effect modelled
-            }
-            bool beyond = false;
-            if (!is_dummy_price(m.price) && m.event_type >= 1 && m.event_type <= 4) {
-                // An event priced outside every visible level of both
-                // snapshots cannot be validated at this depth.
-                bool in_prev = false, in_cur = false;
-                for (const auto& lv : prev_snap.levels) {
-                    in_prev |= (lv.ask_price == m.price || lv.bid_price == m.price);
-                }
-                for (const auto& lv : snap.levels) {
-                    in_cur |= (lv.ask_price == m.price || lv.bid_price == m.price);
-                }
-                beyond = !in_prev && !in_cur;
-            }
-            if (beyond) {
-                ++os.beyond_depth;
-            } else {
-                ++os.checked;
-                bool ok = true, only_revealed = true;
-                std::string why;
-                for (const auto& lv : snap.levels) {
-                    const uint64_t la = seeded.ask_size(lv.ask_price);
-                    const uint64_t lb = seeded.bid_size(lv.bid_price);
-                    const bool ask_ok = la == lv.ask_size;
-                    const bool bid_ok = lb == lv.bid_size;
-                    if (!ask_ok) {
-                        ok = false;
-                        why += " ask@" + std::to_string(lv.ask_price) + ": " + std::to_string(la) + " vs " +
-                               std::to_string(lv.ask_size) + ";";
-                    }
-                    if (!bid_ok) {
-                        ok = false;
-                        why += " bid@" + std::to_string(lv.bid_price) + ": " + std::to_string(lb) + " vs " +
-                               std::to_string(lv.bid_size) + ";";
-                    }
-                    // A mismatch at a price NOT visible in the previous
-                    // snapshot is a newly revealed level (the rank>depth
-                    // order the shift exposed): unverifiable at this
-                    // depth, not an application error.
-                    bool ask_was_visible = false, bid_was_visible = false;
-                    for (const auto& pv : prev_snap.levels) {
-                        ask_was_visible |= (pv.ask_price == lv.ask_price && pv.ask_size > 0);
-                        bid_was_visible |= (pv.bid_price == lv.bid_price && pv.bid_size > 0);
-                    }
-                    if ((!ask_ok && ask_was_visible) || (!bid_ok && bid_was_visible)) only_revealed = false;
-                }
-                if (ok) {
-                    ++os.consistent;
-                } else if (only_revealed) {
-                    ++os.revealed;
-                } else {
-                    ++os.inconsistent;
-                    if (os.first_bad_row == 0) {
-                        os.first_bad_row = os.checked + os.beyond_depth;
-                        os.first_bad_desc = why;
-                    }
-                }
-            }
-        }
-        prev_snap = snap;
-        have_prev = true;
-    }
-    std::printf("DIAGNOSTIC one-step check (seeded from snapshot k-1; NOT a substitute for the long-run verdict):\n");
-    std::printf("  %zu checked: %zu consistent, %zu inconsistent, %zu newly-revealed levels, %zu beyond depth (L%d "
-                "visibility)\n",
-                os.checked, os.consistent, os.inconsistent, os.revealed, os.beyond_depth,
-                static_cast<int>(prev_snap.levels.size()));
-    if (os.first_bad_row != 0) {
-        std::printf("  first inconsistent step %zu: %s\n", os.first_bad_row, os.first_bad_desc.c_str());
-    }
-    return 0;
-}
-
-// ─────────────────────────────────────────────────────────────────────────
-// Differential check: translate events to engine commands, run BOTH books
-// ─────────────────────────────────────────────────────────────────────────
-struct DiffStats {
-    size_t messages = 0;
-    size_t commands = 0;         // submitted to both books
-    size_t accepted = 0, rejected = 0, skipped = 0, transformed = 0;
-    size_t parity_failures = 0;
-    size_t first_divergence = 0;
-    std::string first_desc;
 };
 
-int run_differential(const std::string& msg_path, const std::string& book_path, size_t limit) {
-    (void)book_path;  // pairing checked by reconstruct; differential is event-driven
-    MessageReader msgs;
-    std::string err;
-    if (!MessageReader::load(msg_path, msgs, err)) {
-        std::fprintf(stderr, "hft_replay: %s\n", err.c_str());
-        return 1;
-    }
-    // Engine geometry from the data: LOBSTER prices are 1/10,000-dollar
-    // integers (e.g. 5859400 = $585.94). Use a 0..(observed_max*2) range
-    // and a generous id space; ids are REMAPPED (feed id -> engine id) to
-    // stay inside the uint32 id space.
-    // First pass: observe price extremes and id count.
-    int64_t min_p = INT64_MAX, max_p = INT64_MIN;
-    size_t distinct_ids_hint = 0;
-    {
-        std::unordered_map<uint64_t, bool> seen;
-        Message m;
-        std::string merr;
-        size_t line = 0;
-        while (msgs.next(m, merr, line)) {
-            if (!is_dummy_price(m.price)) {
-                min_p = std::min(min_p, m.price);
-                max_p = std::max(max_p, m.price);
+// Track external IDs and aggregate prices together so the expected top N
+// is independent of the prices printed in the snapshot.
+struct Ledger {
+    std::unordered_map<uint64_t, Message> orders;
+    Depth depth;
+
+    bool apply(const Message& m) {
+        if (m.event_type > 4) return true;
+        auto it = orders.find(m.order_id);
+        if (m.event_type == 1) {
+            // A filtered stream can miss a previous deletion. Do not double
+            // count an ID that reappears with a new submission.
+            if (it != orders.end()) {
+                const auto& old = it->second;
+                depth.subtract(old.direction, old.price, old.size);
             }
-            seen[m.order_id] = true;
+            orders[m.order_id] = m;
+            depth.side(m.direction)[m.price] += m.size;
+            return true;
         }
-        distinct_ids_hint = seen.size();
-        if (min_p == INT64_MAX) {
-            std::fprintf(stderr, "hft_replay: no usable prices in %s\n", msg_path.c_str());
-            return 1;
+        if (it == orders.end()) return false;
+        auto& old = it->second;
+        const auto removed = m.event_type == 3 ? old.size : std::min(old.size, m.size);
+        depth.subtract(old.direction, old.price, removed);
+        old.size -= removed;
+        if (!old.size) orders.erase(it);
+        return true;
+    }
+};
+
+struct Comparison {
+    bool short_qty = false, long_qty = false, wrong_price = false;
+    std::string first;
+    bool matches() const { return !(short_qty || long_qty || wrong_price); }
+};
+
+Comparison compare_depth(const Depth& depth, const BookRow& row, bool explain = false) {
+    Comparison result;
+    auto ask = depth.asks.begin();
+    auto bid = depth.bids.rbegin();
+    for (size_t i = 0; i < row.levels.size(); ++i) {
+        const auto& lv = row.levels[i];
+        auto compare = [&](auto& it, auto end, bool buy, int64_t price, uint64_t size) {
+            const int64_t expected_p = it == end ? (buy ? kEmptyBid : kEmptyAsk) : it->first;
+            const uint64_t expected_s = it == end ? 0 : it->second;
+            if (it != end) ++it;
+            if (price == expected_p && size == expected_s) return;
+            result.wrong_price |= price != expected_p;
+            result.short_qty |= price == expected_p && expected_s < size;
+            result.long_qty |= price == expected_p && expected_s > size;
+            if (explain && result.first.empty()) {
+                result.first = "rank " + std::to_string(i + 1) + (buy ? " bid" : " ask") + " ledger " +
+                               std::to_string(expected_s) + "@" + std::to_string(expected_p) + " vs snapshot " +
+                               std::to_string(size) + "@" + std::to_string(price);
+            }
+        };
+        compare(ask, depth.asks.end(), false, lv.ask_price, lv.ask_size);
+        compare(bid, depth.bids.rend(), true, lv.bid_price, lv.bid_size);
+    }
+    return result;
+}
+
+struct OneStep {
+    size_t checked = 0, consistent = 0, inconsistent = 0, revealed = 0, beyond = 0;
+    std::string first;
+    void observe(size_t row_number, const BookRow& prev, const Message& m, const BookRow& now) {
+        // Snapshots have no IDs. Type 2, 3 and 4 events all remove their
+        // stated quantity from the indicated side and price.
+        Depth d;
+        for (const auto& l : prev.levels) {
+            if (l.ask_size) d.asks[l.ask_price] = l.ask_size;
+            if (l.bid_size) d.bids[l.bid_price] = l.bid_size;
         }
+        bool may_reveal = false;
+        bool invalid = false;
+        if (m.event_type <= 4) {
+            auto& levels = d.side(m.direction);
+            auto it = levels.find(m.price);
+            if (m.event_type == 1) {
+                levels[m.price] += m.size;
+            } else if (it == levels.end()) {
+                // An absent price is unverifiable only below the visible
+                // boundary of a full side.
+                if (levels.size() == prev.levels.size() &&
+                    (m.direction == 1 ? m.price < levels.begin()->first : m.price > levels.rbegin()->first)) {
+                    ++beyond;
+                    return;
+                }
+                invalid = true;
+            } else if (m.size > it->second) {
+                invalid = true;
+            } else {
+                may_reveal = levels.size() == prev.levels.size() && m.size == it->second;
+                d.subtract(m.direction, m.price, m.size);
+            }
+        }
+        ++checked;
+        auto result = compare_depth(d, now, first.empty());
+        if (!invalid && result.matches()) {
+            ++consistent;
+            return;
+        }
+        // When one whole level disappears, only the last rank on that
+        // side can be new. It must be worse than every previous price.
+        if (may_reveal) {
+            const auto& tail = now.levels.back();
+            const auto& prior = prev.levels.back();
+            if (m.direction == 1 && tail.bid_size && tail.bid_price < prior.bid_price)
+                d.bids[tail.bid_price] = tail.bid_size;
+            if (m.direction == -1 && tail.ask_size && tail.ask_price > prior.ask_price)
+                d.asks[tail.ask_price] = tail.ask_size;
+            if (compare_depth(d, now).matches()) {
+                ++revealed;
+                return;
+            }
+        }
+        ++inconsistent;
+        if (first.empty())
+            first = "row " + std::to_string(row_number) + ": " + (invalid ? "invalid visible reduction" : result.first);
     }
-    // Reload for the actual run (deterministic fresh pass).
-    if (!MessageReader::load(msg_path, msgs, err)) {
-        std::fprintf(stderr, "hft_replay: %s\n", err.c_str());
-        return 1;
+};
+
+int run_reconstruct(const std::vector<Message>& msgs, BookReader& reader, bool full) {
+    Ledger ledger;
+    OneStep step;
+    BookRow previous;
+    size_t matched = 0, untracked = 0, unsupported = 0, short_qty = 0, long_qty = 0, wrong_price = 0;
+    size_t compared[4] = {}, agree[4] = {}, by_type[8] = {};
+    std::string first;
+    const bool valid = paired_rows(reader, msgs, [&](size_t i, const Message& m, const BookRow& snap) {
+        ++by_type[m.event_type];
+        if (m.event_type > 4) ++unsupported;
+        if (!ledger.apply(m)) ++untracked;
+        const auto result = compare_depth(ledger.depth, snap, full || first.empty());
+        const size_t q = i * 4 / msgs.size();
+        ++compared[q];
+        if (result.matches()) {
+            ++matched;
+            ++agree[q];
+        } else {
+            short_qty += result.short_qty;
+            long_qty += result.long_qty;
+            wrong_price += result.wrong_price;
+            if (first.empty()) first = "row " + std::to_string(i + 1) + ": " + result.first;
+        }
+        if (full) std::printf("row %zu: %s\n", i + 1, result.matches() ? "matched" : result.first.c_str());
+        if (i) step.observe(i + 1, previous, m, snap);
+        previous = snap;
+    });
+    if (!valid) return 1;
+    const auto n = msgs.size();
+    std::printf("rows: %zu total, %zu compared, %zu matched, %zu mismatched, 0 unverifiable\n", n, n, matched,
+                n - matched);
+    std::printf(
+        "   (identity check: matched %zu + mismatched %zu = compared %zu; compared %zu + unverifiable 0 = total %zu)\n",
+        matched, n - matched, n, n, n);
+    std::printf("unknown order ids: %zu, unsupported events: %zu\n", untracked, unsupported);
+    std::printf("message mix: 1:%zu 2:%zu 3:%zu 4:%zu 5:%zu 6:%zu 7:%zu\n", by_type[1], by_type[2], by_type[3],
+                by_type[4], by_type[5], by_type[6], by_type[7]);
+    std::printf("snapshot agreement: %zu/%zu = %.2f%% (coverage %zu/%zu = 100.00%%)\n", matched, n, 100.0 * matched / n,
+                n, n);
+    std::printf(
+        "mismatch reasons: price/rank %zu, short at same price %zu, long at same price %zu (rows may overlap)\n",
+        wrong_price, short_qty, long_qty);
+    std::printf("agreement by quartile: Q1 %zu/%zu, Q2 %zu/%zu, Q3 %zu/%zu, Q4 %zu/%zu\n", agree[0], compared[0],
+                agree[1], compared[1], agree[2], compared[2], agree[3], compared[3]);
+    if (!first.empty()) std::printf("FIRST DIVERGENCE at %s\n", first.c_str());
+    std::printf(
+        "DIAGNOSTIC one-step check: %zu checked: %zu consistent, %zu inconsistent, %zu newly-revealed levels, %zu "
+        "beyond depth\n",
+        step.checked, step.consistent, step.inconsistent, step.revealed, step.beyond);
+    if (!step.first.empty()) std::printf("  first inconsistent step %s\n", step.first.c_str());
+    std::printf("VERDICT: %s\n", matched == n ? "PASS" : "MISMATCH");
+    return matched == n ? 0 : 1;
+}
+
+// The predecoded benchmark, end-to-end replay and differential check
+// issue the same command stream, including the reserved synthetic taker.
+struct Command {
+    size_t row;
+    OrderId id;
+    OrderType type;
+    Price price;
+    Quantity quantity;
+    Side side;
+    bool operator==(const Command&) const = default;
+};
+
+struct Workload {
+    std::vector<Command> commands;
+    OrderId taker = 0;
+    size_t capacity = 0, transformed = 0;
+    Price low = UINT32_MAX, high = 0;
+    bool translate(const std::vector<Message>& msgs) {
+        if (msgs.size() >= UINT32_MAX - 1) {
+            std::fprintf(stderr, "too many messages for the engine ID range\n");
+            return false;
+        }
+        // The number of distinct mapped IDs cannot exceed the input size.
+        taker = static_cast<OrderId>(msgs.size() + 1);
+        std::unordered_map<uint64_t, OrderId> ids;
+        commands.reserve(msgs.size());
+        for (size_t i = 0; i < msgs.size(); ++i) {
+            const auto& m = msgs[i];
+            if (m.event_type == 1) {
+                const auto price = static_cast<Price>(m.price);
+                low = std::min(low, price);
+                high = std::max(high, price);
+                auto it = ids.try_emplace(m.order_id, static_cast<OrderId>(ids.size() + 1)).first;
+                commands.push_back(
+                    {i + 1, it->second, OrderType::Limit, price, m.size, m.direction == 1 ? Side::Buy : Side::Sell});
+            } else if (m.event_type == 3 || m.event_type == 4) {
+                auto it = ids.find(m.order_id);
+                if (it == ids.end()) continue;  // pre-window order
+                if (m.event_type == 3)
+                    commands.push_back({i + 1, it->second, OrderType::Cancel, 0, 0, Side::Buy});
+                else {
+                    ++transformed;
+                    commands.push_back(
+                        {i + 1, taker, OrderType::Market, 0, m.size, m.direction == 1 ? Side::Sell : Side::Buy});
+                }
+            }
+        }
+        if (commands.empty()) {
+            std::printf("VERDICT: BLOCKED (zero commands)\n");
+            return false;
+        }
+        if (uint64_t{high} - low + 1 > (1ULL << 26)) {
+            std::fprintf(stderr, "observed price span exceeds the engine limit\n");
+            return false;
+        }
+        capacity = std::min<size_t>(ids.size(), 1'500'000);
+        return true;
     }
-    // Book geometry: engine prices are uint32 ticks. Feed prices are used
-    // as ticks directly (they are integers; the engine is price-unit
-    // agnostic). Give headroom on both ends.
-    const Price e_min = 0;
-    const Price e_max = static_cast<Price>(std::min<uint64_t>(static_cast<uint64_t>(max_p) * 2 + 1000, 4'000'000'000u));
-    const size_t max_ids = std::min<size_t>(distinct_ids_hint * 2 + 1000, 4'000'000);
-    // Cap active orders so memory stays bounded on 4 GB hosts: at most
-    // ~1M resting orders.
-    const size_t pool_cap = std::min<size_t>(max_ids, 1'500'000);
+};
 
-    OrderBook engine(max_ids, pool_cap, e_min, e_max);
-    StdOrderBook ref(max_ids, pool_cap, e_min, e_max);
+const char* state_difference(const OrderBook& engine, const StdOrderBook& ref, OrderId id) {
+    if (engine.active_order_count() != ref.active_order_count()) return "resting count";
+    if (engine.has_bids() != ref.has_bids() || engine.best_bid() != ref.best_bid()) return "best bid";
+    if (engine.has_asks() != ref.has_asks() || engine.best_ask() != ref.best_ask()) return "best ask";
+    if (engine.order_exists(id) != ref.order_exists(id)) return "command ID membership";
+    return nullptr;
+}
 
-    // Deterministic, reversible external-id -> engine-id mapping.
-    // Engine ids are 1-based; feed id 0 never appears (LOBSTER ids are
-    // nonzero). The map grows on demand; ids never collide because feed
-    // ids are unique. Reverse mapping is the same table.
-    std::unordered_map<uint64_t, OrderId> id_map;
-    OrderId next_engine_id = 1;
-
-    DiffStats st;
-    Message m;
-    std::string merr;
-    size_t line = 0;
+int run_differential(const std::vector<Message>& msgs, const Workload& work, bool trace) {
+    OrderBook engine(work.taker, work.capacity, work.low, work.high);
+    StdOrderBook ref(work.taker, work.capacity, work.low, work.high);
     std::vector<Trade> et, rt;
-    auto ecb = [&](const Trade& t) noexcept { et.push_back(t); };
-    auto rcb = [&](const Trade& t) noexcept { rt.push_back(t); };
-    std::vector<std::string> notes;  // conversions/approximations/omissions
-
-    auto map_id = [&](uint64_t feed_id) -> OrderId {
-        auto it = id_map.find(feed_id);
-        if (it != id_map.end()) return it->second;
-        const OrderId eid = next_engine_id++;
-        id_map.emplace(feed_id, eid);
-        return eid;
-    };
-
-    auto submit = [&](OrderId id, OrderType type, Price px, Quantity qty, Side side) {
+    size_t accepted = 0;
+    for (const auto& c : work.commands) {
         et.clear();
         rt.clear();
         Quantity ef = 0, rf = 0;
-        RejectReason er = engine.add_order(id, type, px, qty, side, ecb, &ef);
-        RejectReason rr = ref.add_order(id, type, px, qty, side, rcb, &rf);
-        ++st.commands;
-        if (er == RejectReason::Accepted) ++st.accepted; else ++st.rejected;
-        if (er != rr || ef != rf || et.size() != rt.size()) {
-            if (st.first_divergence == 0) {
-                st.first_divergence = st.messages;
-                st.first_desc = "reject " + std::to_string(static_cast<int>(er)) + " vs " +
-                                std::to_string(static_cast<int>(rr)) + ", filled " + std::to_string(ef) + " vs " +
-                                std::to_string(rf) + ", trades " + std::to_string(et.size()) + " vs " +
-                                std::to_string(rt.size());
-            }
-            ++st.parity_failures;
-            return false;
+        const auto er = engine.add_order(
+            c.id, c.type, c.price, c.quantity, c.side, [&](const Trade& t) noexcept { et.push_back(t); }, &ef);
+        const auto rr = ref.add_order(
+            c.id, c.type, c.price, c.quantity, c.side, [&](const Trade& t) noexcept { rt.push_back(t); }, &rf);
+        accepted += er == RejectReason::Accepted;
+        if (trace) {
+            std::printf("command %zu id=%u type=%d price=%u qty=%u side=%d result=%d filled=%u live=%zu\n", c.row, c.id,
+                        static_cast<int>(c.type), c.price, c.quantity, static_cast<int>(c.side), static_cast<int>(er),
+                        ef, engine.active_order_count());
+            for (const auto& t : et) std::printf("fill %u %u %u %u\n", t.maker_id, t.taker_id, t.price, t.quantity);
         }
-        for (size_t i = 0; i < et.size(); ++i) {
-            if (et[i].maker_id != rt[i].maker_id || et[i].taker_id != rt[i].taker_id || et[i].price != rt[i].price ||
-                et[i].quantity != rt[i].quantity) {
-                if (st.first_divergence == 0) {
-                    st.first_divergence = st.messages;
-                    st.first_desc = "trade " + std::to_string(i) + " field mismatch";
-                }
-                ++st.parity_failures;
-                return false;
-            }
-        }
-        return true;
-    };
-
-    while (msgs.next(m, merr, line)) {
-        ++st.messages;
-        if (limit && st.messages > limit) break;
-        // Translation policy (each entry documents the approximation):
-        //  type 1 (submission)  -> limit add, EXACT.
-        //  type 2 (reduce)      -> NOT expressible (in-place reduction that
-        //      keeps priority is not in the engine's contract: cancel+re-add
-        //      loses priority). SKIPPED, counted.
-        //  type 3 (deletion)    -> cancel by id, EXACT.
-        //  type 4 (visible execution) -> derived workload: an opposite-side
-        //      market taker with a RESERVED synthetic id consumes the maker.
-        //      This is an APPROXIMATION: the historical aggressor's own
-        //      instruction was not observable; we drive the fill, not
-        //      replay an instruction.
-        //  type 5/6/7           -> hidden/halt/other: SKIPPED, counted.
-        switch (m.event_type) {
-            case 1: {
-                if (is_dummy_price(m.price) || m.size == 0) {
-                    ++st.skipped;
+        const char* mismatch = state_difference(engine, ref, c.id);
+        if (er != rr)
+            mismatch = "reject reason";
+        else if (ef != rf)
+            mismatch = "filled quantity";
+        else if (et.size() != rt.size())
+            mismatch = "trade count";
+        else
+            for (size_t i = 0; i < et.size(); ++i) {
+                if (et[i].maker_id != rt[i].maker_id || et[i].taker_id != rt[i].taker_id ||
+                    et[i].price != rt[i].price || et[i].quantity != rt[i].quantity) {
+                    mismatch = "ordered trade fields";
                     break;
                 }
-                const OrderId id = map_id(m.order_id);
-                const Side side = m.direction == 1 ? Side::Buy : Side::Sell;
-                submit(id, OrderType::Limit, static_cast<Price>(m.price), m.size, side);
-                break;
             }
-            case 2: {
-                ++st.skipped;  // documented omission: priority-preserving reduction
-                break;
-            }
-            case 3: {
-                auto it = id_map.find(m.order_id);
-                if (it == id_map.end()) {
-                    ++st.skipped;  // deletion of a pre-window order: nothing to cancel
-                } else {
-                    et.clear();
-                    rt.clear();
-                    RejectReason er = engine.cancel_order(it->second);
-                    RejectReason rr = ref.cancel_order(it->second);
-                    ++st.commands;
-                    if (er == RejectReason::Accepted) ++st.accepted; else ++st.rejected;
-                    if (er != rr) {
-                        if (st.first_divergence == 0) {
-                            st.first_divergence = st.messages;
-                            st.first_desc = "cancel reject diverged";
-                        }
-                        ++st.parity_failures;
-                    }
-                }
-                break;
-            }
-            case 4: {
-                auto it = id_map.find(m.order_id);
-                if (it == id_map.end() || m.size == 0) {
-                    ++st.skipped;
-                    break;
-                }
-                // Derived taker: reserved synthetic id beyond the mapped
-                // range (never collides with feed ids). Direction: the
-                // maker's OPPOSITE side.
-                const OrderId taker_id = static_cast<OrderId>(max_ids);  // reserved slot
-                const Side taker_side = m.direction == 1 ? Side::Sell : Side::Buy;
-                ++st.transformed;
-                submit(taker_id, OrderType::Market, 0, m.size, taker_side);
-                break;
-            }
-            default:
-                ++st.skipped;
-                break;
+        if (mismatch) {
+            std::printf(
+                "FIRST DIVERGENCE at message %zu: %s (engine/ref live %zu/%zu, result %d/%d, filled %u/%u, trades "
+                "%zu/%zu)\n",
+                c.row, mismatch, engine.active_order_count(), ref.active_order_count(), static_cast<int>(er),
+                static_cast<int>(rr), ef, rf, et.size(), rt.size());
+            std::printf("VERDICT: MISMATCH\n");
+            return 1;
         }
     }
-
-    std::printf("=== differential matching (engine vs StdOrderBook) on %s ===\n", msg_path.c_str());
-    std::printf("messages: %zu -> commands: %zu (accepted %zu, rejected %zu)\n", st.messages, st.commands, st.accepted,
-                st.rejected);
-    std::printf("translation: %zu events transformed to derived takers (type 4), %zu skipped (type 2 reduce, 5/6/7, "
-                "unknown ids, dummy prices)\n",
-                st.transformed, st.skipped);
-    std::printf("approximations: type-4 executions driven by a synthetic opposite-side market taker (the historical "
-                "aggressor instruction is not in the data); type-2 priority-preserving reductions omitted (engine "
-                "contract has no in-place reduce)\n");
-    if (st.parity_failures == 0) {
-        std::printf("VERDICT: PASS — %zu commands with full engine/reference parity\n", st.commands);
-        return st.commands > 0 ? 0 : 1;
-    }
-    std::printf("FIRST DIVERGENCE at message %zu: %s\n", st.first_divergence, st.first_desc.c_str());
-    std::printf("VERDICT: MISMATCH — %zu parity failures\n", st.parity_failures);
-    return 1;
+    const size_t n = work.commands.size();
+    std::printf("messages: %zu -> commands: %zu (accepted %zu, rejected %zu)\n", msgs.size(), n, accepted,
+                n - accepted);
+    std::printf(
+        "translation: %zu derived opposite-side market takers (type 4), %zu skipped (type 2, 5/6/7, unknown IDs)\n",
+        work.transformed, msgs.size() - n);
+    std::printf("VERDICT: PASS — %zu commands with engine/reference parity\n", n);
+    return 0;
 }
-
-// ─────────────────────────────────────────────────────────────────────────
-// Controlled fixtures: hand-computed traces with exact outcomes
-// ─────────────────────────────────────────────────────────────────────────
 
 struct FixtureResult {
     bool ok;
@@ -686,37 +411,34 @@ struct FixtureResult {
 /// The hand-calculated reconstruction fixture: two asks (IDs 41, 42) for
 /// 10 and 15 at 10050; reduce ID 41 by 4; execute the remaining 6 against
 /// ID 41. Ask totals after the four events must be 10, 25, 21, 15; only
-/// ID 42 remains; FIFO preserved.
+/// ID 42 remains.
 FixtureResult fixture_ledger_arithmetic() {
     Ledger ledger;
-    uint64_t seq = 0;
     Message m{};
     auto ask_total_10050 = [&]() {
-        uint64_t t = 0;
-        for (const auto& kv : ledger.ask_depth(10))
-            if (kv.first == 10050) t = kv.second;
-        return t;
+        const auto it = ledger.depth.asks.find(10050);
+        return it == ledger.depth.asks.end() ? uint64_t{0} : it->second;
     };
     // Event 1: submit ask 41 for 10 @ 10050.
     m = Message{1000, 1, 41, 10, 10050, -1};
-    ledger.submit(m, seq++);
+    ledger.apply(m);
     if (ask_total_10050() != 10) return {false, "event 1: total " + std::to_string(ask_total_10050()) + " != 10"};
-    if (!ledger.has(41)) return {false, "event 1: id 41 missing"};
+    if (!ledger.orders.contains(41)) return {false, "event 1: id 41 missing"};
     // Event 2: submit ask 42 for 15 @ 10050.
     m = Message{2000, 1, 42, 15, 10050, -1};
-    ledger.submit(m, seq++);
+    ledger.apply(m);
     if (ask_total_10050() != 25) return {false, "event 2: total " + std::to_string(ask_total_10050()) + " != 25"};
     // Event 3: reduce id 41 by 4 (in place, priority kept).
     m = Message{3000, 2, 41, 4, 10050, -1};
-    if (!ledger.reduce(m)) return {false, "event 3: reduce lost id 41"};
+    if (!ledger.apply(m)) return {false, "event 3: reduce lost id 41"};
     if (ask_total_10050() != 21) return {false, "event 3: total " + std::to_string(ask_total_10050()) + " != 21"};
     // Event 4: execute the remaining 6 of id 41.
     m = Message{4000, 4, 41, 6, 10050, -1};
-    if (!ledger.execute(m)) return {false, "event 4: execute lost id 41"};
+    if (!ledger.apply(m)) return {false, "event 4: execute lost id 41"};
     if (ask_total_10050() != 15) return {false, "event 4: total " + std::to_string(ask_total_10050()) + " != 15"};
-    if (ledger.has(41)) return {false, "event 4: id 41 should be gone"};
-    if (!ledger.has(42)) return {false, "event 4: id 42 must remain"};
-    return {true, "ledger arithmetic fixture: totals 10/25/21/15, FIFO kept, only id 42 remains"};
+    if (ledger.orders.contains(41)) return {false, "event 4: id 41 should be gone"};
+    if (!ledger.orders.contains(42)) return {false, "event 4: id 42 must remain"};
+    return {true, "ledger arithmetic fixture: totals 10/25/21/15, only id 42 remains"};
 }
 
 /// The two-book regression trace from the design document (§4). Books A
@@ -727,10 +449,11 @@ FixtureResult fixture_two_book_trace() {
     OrderBook A(64, 4, 1000, 5100);
     OrderBook B(64, 4, 1000, 5100);
 
-    auto expect = [](bool cond, const char* what) { return cond ? FixtureResult{true, ""} : FixtureResult{false, what}; }
+    auto expect = [](bool cond, const char* what) {
+        return cond ? FixtureResult{true, ""} : FixtureResult{false, what};
+    };
 
     // Step 1: B rests bid ID 41 for 7 at 5096. Retained through step 7.
-    ;
     if (auto r = expect(B.add_order(41, OrderType::Limit, 5096, 7, Side::Buy, cb) == RejectReason::Accepted,
                         "step 1: B bid 41 rejected");
         !r.ok)
@@ -758,7 +481,8 @@ FixtureResult fixture_two_book_trace() {
     if (auto r = expect(A.level_total_quantity(Side::Sell, 5096) == 6, "step 2: 5096 total != 6"); !r.ok) return r;
     if (auto r = expect(A.active_order_count() == 4, "step 2: A should be FULL (pool 4)"); !r.ok) return r;
 
-    // Step 3: A buys 5 at 5095 with ID 30 -> trades (41,30,5095,3), (7,30,5095,2). ID 7 leads with 3. ID 41 absent in A.
+    // Step 3: A buys 5 at 5095 with ID 30 -> trades (41,30,5095,3), (7,30,5095,2). ID 7 leads with 3. ID 41 absent in
+    // A.
     {
         std::vector<Trade> got;
         auto lcb = [&](const Trade& t) noexcept { got.push_back(t); };
@@ -768,14 +492,14 @@ FixtureResult fixture_two_book_trace() {
             return r;
         if (auto r = expect(got.size() == 2, "step 3: expected 2 trades"); !r.ok) return r;
         if (got.size() == 2) {
-            if (auto r = expect(got[0].maker_id == 41 && got[0].taker_id == 30 && got[0].price == 5095 &&
-                                    got[0].quantity == 3,
-                                "step 3: trade[0] wrong");
+            if (auto r = expect(
+                    got[0].maker_id == 41 && got[0].taker_id == 30 && got[0].price == 5095 && got[0].quantity == 3,
+                    "step 3: trade[0] wrong");
                 !r.ok)
                 return r;
-            if (auto r = expect(got[1].maker_id == 7 && got[1].taker_id == 30 && got[1].price == 5095 &&
-                                    got[1].quantity == 2,
-                                "step 3: trade[1] wrong");
+            if (auto r = expect(
+                    got[1].maker_id == 7 && got[1].taker_id == 30 && got[1].price == 5095 && got[1].quantity == 2,
+                    "step 3: trade[1] wrong");
                 !r.ok)
                 return r;
         }
@@ -804,14 +528,15 @@ FixtureResult fixture_two_book_trace() {
         return r;
     if (auto r = expect(A.level_total_quantity(Side::Sell, 5095) == 6, "step 5: 5095 total != 6"); !r.ok) return r;
 
-    // Step 6: A buys 8 at 5095 with limit ID 31 -> trades (22,31,5095,4), (41,31,5095,2); bid 31 rests for 2; ask 60 stays.
+    // Step 6: A buys 8 at 5095 with limit ID 31 -> trades (22,31,5095,4), (41,31,5095,2); bid 31 rests for 2; ask 60
+    // stays.
     {
         std::vector<Trade> got;
         auto lcb = [&](const Trade& t) noexcept { got.push_back(t); };
         Quantity filled = 0;
-        if (auto r = expect(A.add_order(31, OrderType::Limit, 5095, 8, Side::Buy, lcb, &filled) ==
-                                RejectReason::Accepted,
-                            "step 6: buy 31 rejected");
+        if (auto r =
+                expect(A.add_order(31, OrderType::Limit, 5095, 8, Side::Buy, lcb, &filled) == RejectReason::Accepted,
+                       "step 6: buy 31 rejected");
             !r.ok)
             return r;
         if (auto r = expect(got.size() == 2, "step 6: expected 2 trades"); !r.ok) return r;
@@ -822,7 +547,8 @@ FixtureResult fixture_two_book_trace() {
                 return r;
         }
         if (auto r = expect(filled == 6, "step 6: filled != 6"); !r.ok) return r;
-        if (auto r = expect(A.order_exists(31) && A.level_total_quantity(Side::Buy, 5095) == 2, "step 6: bid 31 must rest 2");
+        if (auto r = expect(A.order_exists(31) && A.level_total_quantity(Side::Buy, 5095) == 2,
+                            "step 6: bid 31 must rest 2");
             !r.ok)
             return r;
         if (auto r = expect(A.level_total_quantity(Side::Sell, 5096) == 6, "step 6: ask 60 must remain"); !r.ok)
@@ -843,7 +569,8 @@ FixtureResult fixture_two_book_trace() {
             !r.ok)
             return r;
         if (auto r = expect(filled == 6, "step 7: filled != 6"); !r.ok) return r;
-        if (auto r = expect(!A.has_asks() && A.active_order_count() == 1 && A.order_exists(31), "step 7: A must hold only bid 31");
+        if (auto r = expect(!A.has_asks() && A.active_order_count() == 1 && A.order_exists(31),
+                            "step 7: A must hold only bid 31");
             !r.ok)
             return r;
         if (auto r = expect(B.level_total_quantity(Side::Buy, 5096) == 7, "step 7: B's bid 41 must be untouched");
@@ -856,8 +583,9 @@ FixtureResult fixture_two_book_trace() {
         std::vector<Trade> got;
         auto lcb = [&](const Trade& t) noexcept { got.push_back(t); };
         Quantity filled = 0;
-        if (auto r = expect(B.add_order(31, OrderType::Market, 0, 7, Side::Sell, lcb, &filled) == RejectReason::Accepted,
-                            "step 8: B market sell rejected");
+        if (auto r =
+                expect(B.add_order(31, OrderType::Market, 0, 7, Side::Sell, lcb, &filled) == RejectReason::Accepted,
+                       "step 8: B market sell rejected");
             !r.ok)
             return r;
         if (auto r = expect(got.size() == 1 && got[0].maker_id == 41 && got[0].taker_id == 31 && got[0].price == 5096 &&
@@ -942,8 +670,7 @@ FixtureResult fixture_two_book_trace_mirrored() {
             return {false, "mirror step 8 trade wrong"};
     }
     if (A.cancel_order(31) != RejectReason::Accepted) return {false, "mirror step 8: cancel failed"};
-    if (A.active_order_count() != 0 || B.active_order_count() != 0)
-        return {false, "mirror step 8: books not empty"};
+    if (A.active_order_count() != 0 || B.active_order_count() != 0) return {false, "mirror step 8: books not empty"};
     return {true, "two-book mirrored trace: all steps at reflected prices"};
 }
 
@@ -980,22 +707,34 @@ FixtureResult fixture_slot_reuse_variant() {
     return {true, "slot-reuse variant: freed slot reused by a different id, FIFO preserved"};
 }
 
+// Negative control: both accepted the same order, then one book lost it.
+FixtureResult fixture_state_difference() {
+    OrderBook engine(8, 8, 0, 200);
+    StdOrderBook ref(8, 8, 0, 200);
+    auto ignore = [](const Trade&) noexcept {};
+    if (engine.add_order(1, OrderType::Limit, 100, 5, Side::Buy, ignore) != RejectReason::Accepted ||
+        ref.add_order(1, OrderType::Limit, 100, 5, Side::Buy, ignore) != RejectReason::Accepted ||
+        state_difference(engine, ref, 1) != nullptr || engine.cancel_order(1) != RejectReason::Accepted)
+        return {false, "could not set up divergent books"};
+    const auto* diff = state_difference(engine, ref, 1);
+    if (!diff || std::strcmp(diff, "resting count") != 0) return {false, "missed missing order"};
+    return {true, "detected a missing resting order"};
+}
+
 int run_fixtures() {
     int failures = 0;
     const struct {
         const char* name;
         FixtureResult (*fn)();
     } fixtures[] = {
-        {"ledger-arithmetic", &fixture_ledger_arithmetic},
-        {"two-book-trace", &fixture_two_book_trace},
-        {"two-book-mirrored", &fixture_two_book_trace_mirrored},
+        {"ledger-arithmetic", &fixture_ledger_arithmetic},   {"state-difference", &fixture_state_difference},
+        {"two-book-trace", &fixture_two_book_trace},         {"two-book-mirrored", &fixture_two_book_trace_mirrored},
         {"slot-reuse-variant", &fixture_slot_reuse_variant},
     };
     std::printf("=== controlled replay fixtures ===\n");
     for (const auto& f : fixtures) {
         const FixtureResult r = f.fn();
-        std::printf("  %-22s %s%s%s\n", f.name, r.ok ? "PASS" : "FAIL", r.ok ? " — " : " — ",
-                    r.detail.c_str());
+        std::printf("  %-22s %s — %s\n", f.name, r.ok ? "PASS" : "FAIL", r.detail.c_str());
         if (!r.ok) ++failures;
     }
     std::printf("VERDICT: %s (%zu/%zu fixtures)\n", failures == 0 ? "PASS" : "FAIL",
@@ -1003,271 +742,194 @@ int run_fixtures() {
     return failures == 0 ? 0 : 1;
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// Manifest: record provenance facts for a dataset pair
-// ─────────────────────────────────────────────────────────────────────────
-int run_manifest(const std::string& msg_path, const std::string& book_path) {
-    MessageReader msgs;
-    BookReader snaps;
-    std::string err;
-    if (!MessageReader::load(msg_path, msgs, err) || !BookReader::load(book_path, snaps, err)) {
-        std::fprintf(stderr, "hft_replay: %s\n", err.c_str());
-        return 1;
-    }
-    Message m;
-    BookRow row;
-    std::string merr;
-    size_t line = 0, msg_rows = 0, book_rows = 0, depth = 0;
-    uint64_t first_ts = 0, last_ts = 0;
-    int64_t min_p = INT64_MAX, max_p = INT64_MIN;
-    size_t by_type[8] = {0};
-    while (msgs.next(m, merr, line)) {
-        if (msg_rows == 0) first_ts = m.timestamp_ns;
-        last_ts = m.timestamp_ns;
-        if (!is_dummy_price(m.price)) {
-            min_p = std::min(min_p, m.price);
-            max_p = std::max(max_p, m.price);
+int run_manifest(const std::string& msg_path, const std::string& book_path, const std::vector<Message>& msgs,
+                 BookReader& snaps) {
+    if (!paired_rows(snaps, msgs, [](size_t, const Message&, const BookRow&) {})) return 1;
+    size_t by_type[8] = {};
+    int64_t lo = INT64_MAX, hi = INT64_MIN;
+    for (const auto& m : msgs) {
+        ++by_type[m.event_type];
+        if (m.event_type <= 5 && !is_dummy_price(m.price)) {
+            lo = std::min(lo, m.price);
+            hi = std::max(hi, m.price);
         }
-        by_type[static_cast<size_t>(m.event_type)]++;
-        ++msg_rows;
     }
-    while (snaps.next(row, merr, line)) {
-        depth = row.levels.size();
-        ++book_rows;
-    }
-    std::printf("manifest:\n");
-    std::printf("  message file   : %s (%zu rows)\n", msg_path.c_str(), msg_rows);
-    std::printf("  orderbook file : %s (%zu rows, depth %zu)\n", book_path.c_str(), book_rows, depth);
-    std::printf("  time range    : %llu .. %llu ns since midnight\n", (unsigned long long)first_ts,
-                (unsigned long long)last_ts);
-    std::printf("  price range   : %lld .. %lld (units of 1/10,000 dollar)\n", (long long)min_p, (long long)max_p);
+    std::printf("manifest:\n  message file   : %s (%zu rows)\n  orderbook file : %s (%zu rows, depth %zu)\n",
+                msg_path.c_str(), msgs.size(), book_path.c_str(), snaps.rows(), snaps.depth());
+    std::printf("  time range    : %llu .. %llu ns since midnight\n",
+                static_cast<unsigned long long>(msgs.front().timestamp_ns),
+                static_cast<unsigned long long>(msgs.back().timestamp_ns));
+    if (lo <= hi)
+        std::printf("  price range   : %lld .. %lld (units of 1/10,000 dollar)\n", static_cast<long long>(lo),
+                    static_cast<long long>(hi));
     std::printf("  event mix     : 1:%zu 2:%zu 3:%zu 4:%zu 5:%zu 6:%zu 7:%zu\n", by_type[1], by_type[2], by_type[3],
                 by_type[4], by_type[5], by_type[6], by_type[7]);
-    std::printf("  paired        : %s\n", msg_rows == book_rows ? "yes (equal row counts)" : "NO (row counts differ)");
-    return msg_rows == book_rows ? 0 : 1;
+    std::printf("  paired        : yes (equal row counts)\n");
+    return 0;
 }
 
-void usage() {
+struct Outcomes {
+    size_t fills = 0, accepted = 0, live = 0;
+    uint64_t volume = 0;
+    bool operator==(const Outcomes&) const = default;
+};
+
+template<class Book>
+Outcomes execute(Book& book, const Workload& work) {
+    Outcomes out;
+    const auto count = [&](const Trade& t) noexcept {
+        ++out.fills;
+        out.volume += t.quantity;
+    };
+    for (const auto& c : work.commands) {
+        const auto result = book.add_order(c.id, c.type, c.price, c.quantity, c.side, count);
+        out.accepted += result == RejectReason::Accepted;
+    }
+    out.live = book.active_order_count();
+    return out;
+}
+
+using Clock = std::chrono::steady_clock;
+struct Timings {
+    std::vector<double> times;
+    void record(Clock::time_point start) {
+        times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    }
+    double median() {
+        std::sort(times.begin(), times.end());
+        return (times[(times.size() - 1) / 2] + times[times.size() / 2]) / 2;
+    }
+    double report(const char* name, size_t n, const char* unit) {
+        const double ms = median();
+        std::printf("%-16s: median %.3f ms (spread %.3f) = %.0f %s/sec", name, ms, times.back() - times.front(),
+                    ms > 0 ? 1000.0 * n / ms : 0.0, unit);
+        return ms;
+    }
+};
+
+int run_bench(const std::string& path, MessageReader& reader, BookReader& snaps, const std::vector<Message>& msgs,
+              const Workload& work, size_t runs) {
+    Timings parse, recon, engine, reference, end_to_end;
+    Outcomes expected;
+    size_t matched = 0;
+    for (size_t r = 0; r < runs; ++r) {
+        // File I/O and book construction are outside every timing window.
+        std::vector<Message> decoded;
+        auto start = Clock::now();
+        if (!read_messages(reader, decoded)) return 1;
+        parse.record(start);
+        Ledger ledger;
+        size_t agreements = 0;
+        start = Clock::now();
+        if (!paired_rows(snaps, decoded, [&](size_t, const Message& m, const BookRow& row) {
+                ledger.apply(m);
+                agreements += compare_depth(ledger.depth, row).matches();
+            }))
+            return 1;
+        recon.record(start);
+        if (r && agreements != matched) return 1;
+        matched = agreements;
+        Outcomes e, f, combined;
+        {
+            OrderBook book(work.taker, work.capacity, work.low, work.high);
+            start = Clock::now();
+            e = execute(book, work);
+            engine.record(start);
+        }
+        {
+            StdOrderBook book(work.taker, work.capacity, work.low, work.high);
+            start = Clock::now();
+            f = execute(book, work);
+            reference.record(start);
+        }
+        {
+            OrderBook book(work.taker, work.capacity, work.low, work.high);
+            std::vector<Message> fresh;
+            Workload translated;
+            start = Clock::now();
+            if (!read_messages(reader, fresh) || !translated.translate(fresh)) return 1;
+            combined = execute(book, translated);
+            end_to_end.record(start);
+            if (translated.commands != work.commands) {
+                std::fprintf(stderr, "inconsistent command stream\n");
+                return 1;
+            }
+        }
+        if (e != f || e != combined || (r && e != expected)) {
+            std::fprintf(stderr, "inconsistent replay outcomes on run %zu\n", r + 1);
+            return 1;
+        }
+        expected = e;
+    }
+    const size_t n = msgs.size(), commands = work.commands.size();
+    std::printf("=== historical workload benchmark: %s (%zu events, %zu runs) ===\n", path.c_str(), n, runs);
+    parse.report("parse only", n, "events");
+    std::printf("\n");
+    recon.report("reconstruction", n, "events");
+    std::printf(" (ledger apply + compare, %zu/%zu matched)\n", matched, n);
+    const double ms = engine.report("engine predecoded", commands, "cmds");
+    std::printf(", %zu commands, %zu accepted, %zu rejected, %zu fills, %llu shares, %zu resting\n", commands,
+                expected.accepted, commands - expected.accepted, expected.fills,
+                static_cast<unsigned long long>(expected.volume), expected.live);
+    const double ref_ms = reference.report("reference", commands, "cmds");
+    std::printf(" — engine speedup %.2fx\n", ms > 0 ? ref_ms / ms : 0.0);
+    end_to_end.report("end-to-end replay", n, "events");
+    std::printf(" (parse + translate + match)\n");
+    return 0;
+}
+
+int usage() {
     std::fprintf(stderr,
                  "usage:\n"
-                 "  hft_replay reconstruct  <message.csv> <orderbook.csv> [--full]\n"
-                 "  hft_replay differential <message.csv> <orderbook.csv> [--limit N]\n"
-                 "  hft_replay bench        <message.csv> <orderbook.csv> [--runs N]\n"
+                 "  hft_replay reconstruct <message.csv> <orderbook.csv> [--full]\n"
+                 "  hft_replay differential <message.csv> <orderbook.csv|x> [--limit N] [--trace]\n"
+                 "  hft_replay bench <message.csv> <orderbook.csv> [--runs N]\n"
                  "  hft_replay fixtures\n"
-                 "  hft_replay manifest    <message.csv> <orderbook.csv>\n");
-}
-
-// ─────────────────────────────────────────────────────────────────────────
-// Benchmark: parsing alone, reconstruction, and the engine on predecoded
-// commands, measured separately with correct denominators.
-// ─────────────────────────────────────────────────────────────────────────
-int run_bench(const std::string& msg_path, const std::string& book_path, size_t runs) {
-    MessageReader msgs;
-    std::string err;
-    if (!MessageReader::load(msg_path, msgs, err)) {
-        std::fprintf(stderr, "hft_replay: %s\n", err.c_str());
-        return 1;
-    }
-    // Predecode all messages once (the parsing-alone phase re-parses raw
-    // bytes each run; the engine phase reuses this vector).
-    std::vector<Message> all;
-    {
-        Message m;
-        std::string merr;
-        size_t line = 0;
-        while (msgs.next(m, merr, line)) all.push_back(m);
-    }
-    const size_t n = all.size();
-
-    // Phase 1: parsing alone (raw bytes -> Message structs).
-    std::vector<double> parse_ms(runs), recon_ms(runs), engine_ms(runs), ref_ms(runs);
-    size_t parse_events = 0, engine_cmds = 0, engine_fills = 0;
-    for (size_t r = 0; r < runs; ++r) {
-        MessageReader fresh;
-        if (!MessageReader::load(msg_path, fresh, err)) {
-            std::fprintf(stderr, "hft_replay: %s\n", err.c_str());
-            return 1;
-        }
-        auto t0 = std::chrono::steady_clock::now();
-        {
-            Message m;
-            std::string merr;
-            size_t line = 0;
-            while (fresh.next(m, merr, line)) ++parse_events;
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        parse_ms[r] = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    }
-
-    // Phase 2: reconstruction (ledger apply + snapshot compare).
-    for (size_t r = 0; r < runs; ++r) {
-        BookReader snaps;
-        if (!BookReader::load(book_path, snaps, err)) {
-            std::fprintf(stderr, "hft_replay: %s\n", err.c_str());
-            return 1;
-        }
-        Ledger ledger;
-        uint64_t seq = 0;
-        BookRow snap;
-        std::string merr;
-        size_t line = 0, compared = 0;
-        auto t0 = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < n; ++i) {
-            const Message& m = all[i];
-            switch (m.event_type) {
-                case 1: ledger.submit(m, seq++); break;
-                case 2: (void)ledger.reduce(m); break;
-                case 3: (void)ledger.remove(m); break;
-                case 4: (void)ledger.execute(m); break;
-                default: break;
-            }
-            if (snaps.next(snap, merr, line)) {
-                ++compared;
-                for (const auto& lv : snap.levels) {
-                    (void)ledger.ask_size(lv.ask_price);
-                    (void)ledger.bid_size(lv.bid_price);
-                }
-            }
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        recon_ms[r] = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    }
-
-    // Phase 3: the engine on predecoded commands (translated once below).
-    // Build the command list once (same translation as run_differential).
-    struct Cmd2 {
-        OrderId id;
-        OrderType type;
-        Price px;
-        Quantity qty;
-        Side side;
-    };
-    std::vector<Cmd2> cmds;
-    {
-        int64_t max_p = 0;
-        for (const auto& m : all)
-            if (!is_dummy_price(m.price)) max_p = std::max(max_p, m.price);
-        std::unordered_map<uint64_t, OrderId> id_map;
-        OrderId next_id = 1;
-        const OrderId reserved_taker = 4'000'000;  // beyond any mapped id count here
-        for (const auto& m : all) {
-            switch (m.event_type) {
-                case 1: {
-                    if (is_dummy_price(m.price) || m.size == 0) break;
-                    OrderId id;
-                    auto it = id_map.find(m.order_id);
-                    if (it == id_map.end()) {
-                        id = next_id++;
-                        id_map.emplace(m.order_id, id);
-                    } else {
-                        id = it->second;
-                    }
-                    cmds.push_back({id, OrderType::Limit, static_cast<Price>(m.price), m.size,
-                                    m.direction == 1 ? Side::Buy : Side::Sell});
-                    break;
-                }
-                case 3: {
-                    auto it = id_map.find(m.order_id);
-                    if (it != id_map.end()) cmds.push_back({it->second, OrderType::Cancel, 0, 0, Side::Buy});
-                    break;
-                }
-                case 4: {
-                    auto it = id_map.find(m.order_id);
-                    if (it != id_map.end() && m.size > 0) {
-                        cmds.push_back({reserved_taker, OrderType::Market, 0, m.size,
-                                        m.direction == 1 ? Side::Sell : Side::Buy});
-                    }
-                    break;
-                }
-                default:
-                    break;
-            }
-        }
-        engine_cmds = cmds.size();
-    }
-    for (size_t r = 0; r < runs; ++r) {
-        OrderBook engine(4'100'000, 1'500'000, 0, 12'000'000);
-        size_t fills = 0;
-        auto t0 = std::chrono::steady_clock::now();
-        for (const auto& c : cmds) {
-            fills += [&] {
-                std::vector<Trade> got;  // deliberately small per-cmd sink
-                auto cb = [&](const Trade& t) noexcept { got.push_back(t); };
-                (void)engine.add_order(c.id, c.type, c.px, c.qty, c.side, cb);
-                return got.size();
-            }();
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        engine_ms[r] = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        engine_fills = fills;
-    }
-    // Phase 4 (reference, for the ratio): the same commands on StdOrderBook.
-    for (size_t r = 0; r < std::min<size_t>(runs, 1); ++r) {  // 1 run: it is slow
-        StdOrderBook ref(4'100'000, 1'500'000, 0, 12'000'000);
-        auto t0 = std::chrono::steady_clock::now();
-        for (const auto& c : cmds) {
-            (void)ref.add_order(c.id, c.type, c.px, c.qty, c.side, [](const Trade&) noexcept {});
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        ref_ms[r] = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    }
-
-    auto median = [](std::vector<double> v) {
-        std::sort(v.begin(), v.end());
-        return v[v.size() / 2];
-    };
-    auto spread = [](std::vector<double> v) {
-        std::sort(v.begin(), v.end());
-        return v.back() - v.front();
-    };
-    std::printf("=== historical workload benchmark: %s (%zu events, %zu runs) ===\n", msg_path.c_str(), n, runs);
-    std::printf("parse only      : median %.2f ms (spread %.2f) = %.0f events/sec\n", median(parse_ms),
-                spread(parse_ms), n / (median(parse_ms) / 1000.0));
-    std::printf("reconstruction  : median %.2f ms (spread %.2f) = %.0f events/sec (ledger apply + compare)\n",
-                median(recon_ms), spread(recon_ms), n / (median(recon_ms) / 1000.0));
-    std::printf("engine predecoded: median %.2f ms (spread %.2f) = %.0f cmds/sec, %zu commands, %zu fills (%.0f "
-                "fills/sec)\n",
-                median(engine_ms), spread(engine_ms), engine_cmds / (median(engine_ms) / 1000.0), engine_cmds,
-                engine_fills, engine_fills / (median(engine_ms) / 1000.0));
-    std::printf("reference (1 run): %.2f ms = %.0f cmds/sec — engine speedup %.1fx\n", ref_ms[0],
-                engine_cmds / (ref_ms[0] / 1000.0), ref_ms[0] / median(engine_ms));
-    std::printf("end-to-end replay: %.2f ms = %.0f events/sec (parse + translate + match)\n",
-                median(parse_ms) + median(engine_ms), n / ((median(parse_ms) + median(engine_ms)) / 1000.0));
-    (void)parse_events;
-    (void)book_path;
-    return 0;
+                 "  hft_replay manifest <message.csv> <orderbook.csv>\n");
+    return 2;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        usage();
-        return 2;
+    if (argc == 2 && std::strcmp(argv[1], "fixtures") == 0) return run_fixtures();
+    if (argc < 4) return usage();
+    const std::string mode = argv[1], msg_path = argv[2], book_path = argv[3];
+    if (mode != "reconstruct" && mode != "manifest" && mode != "bench" && mode != "differential") return usage();
+    bool full = false, trace = false;
+    size_t limit = 0, runs = 5;
+    for (int i = 4; i < argc; ++i) {
+        const std::string key = argv[i];
+        if (mode == "reconstruct" && key == "--full")
+            full = true;
+        else if (mode == "differential" && key == "--trace")
+            trace = true;
+        else if (i + 1 < argc &&
+                 ((mode == "differential" && key == "--limit") || (mode == "bench" && key == "--runs"))) {
+            const char* s = argv[++i];
+            uint64_t n = 0;
+            if (!parse_uint64(s, s + std::strlen(s), n) || n == 0 || n > SIZE_MAX) return usage();
+            (key == "--limit" ? limit : runs) = static_cast<size_t>(n);
+        } else
+            return usage();
     }
-    const std::string mode = argv[1];
-    if (mode == "fixtures") return run_fixtures();
-    if (argc < 4) {
-        usage();
-        return 2;
+    MessageReader reader;
+    BookReader book;
+    std::string err;
+    if (!MessageReader::load(msg_path, reader, err) ||
+        (mode != "differential" && !BookReader::load(book_path, book, err))) {
+        std::fprintf(stderr, "hft_replay: %s\n", err.c_str());
+        return 1;
     }
-    const std::string a = argv[2], b = argv[3];
-    if (mode == "reconstruct") return run_reconstruct(a, b, argc > 4 && std::strcmp(argv[4], "--full") == 0);
-    if (mode == "manifest") return run_manifest(a, b);
-    if (mode == "differential") {
-        size_t limit = 0;
-        for (int i = 4; i + 1 < argc; ++i) {
-            if (std::strcmp(argv[i], "--limit") == 0) limit = static_cast<size_t>(std::strtoull(argv[i + 1], nullptr, 10));
-        }
-        return run_differential(a, b, limit);
+    std::vector<Message> messages;
+    if (!read_messages(reader, messages, limit)) {
+        std::fprintf(stderr, "hft_replay: input %s\n", msg_path.c_str());
+        return 1;
     }
-    if (mode == "bench") {
-        size_t runs = 5;
-        for (int i = 4; i + 1 < argc; ++i) {
-            if (std::strcmp(argv[i], "--runs") == 0) runs = static_cast<size_t>(std::strtoull(argv[i + 1], nullptr, 10));
-        }
-        return run_bench(a, b, runs);
-    }
-    usage();
-    return 2;
+    if (mode == "manifest") return run_manifest(msg_path, book_path, messages, book);
+    if (mode == "reconstruct") return run_reconstruct(messages, book, full);
+    Workload work;
+    if (!work.translate(messages)) return 1;
+    if (mode == "differential") return run_differential(messages, work, trace);
+    return run_bench(msg_path, reader, book, messages, work, runs);
 }
