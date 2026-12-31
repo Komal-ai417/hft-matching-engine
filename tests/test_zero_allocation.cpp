@@ -13,11 +13,8 @@
 // pre-sized vector outside the window; a noop callback is used for the
 // zero-timing legs).
 //
-// Positive control: a book that deliberately allocates on the hot path (a
-// std::vector push_back that must grow past its reserve) is measured the
-// same way and MUST show a positive count — proving the counter detects
-// allocations. Without the control, a zero reading could mean a broken
-// counter.
+// Positive control: growing an empty vector must increment the counter.
+// A second scope runs only arithmetic and must observe zero allocations.
 // ============================================================================
 #include <gtest/gtest.h>
 
@@ -87,7 +84,7 @@ void operator delete(void* p) noexcept {
 void operator delete(void* p, size_t) noexcept {
     std::free(p);
 }
-// Aligned variants (used by some containers on x86-64).
+// Array allocation uses the same counter as scalar allocation.
 void* operator new[](size_t bytes) {
     if (g_counting.load(std::memory_order_relaxed)) {
         g_alloc_count.fetch_add(1, std::memory_order_relaxed);
@@ -351,15 +348,11 @@ TEST(ZeroAllocation, MixedSequenceWithIdReuse) {
 
 // ── The positive control: a hot path that DOES allocate is detected ──────
 TEST(ZeroAllocation, PositiveControlDetectsHotPathAllocation) {
-    TradeSink sink;
-    OrderBook ob(1000, 1000, 0, 2000);
-    // A vector with NO reserve: every growth reallocation is a heap hit.
+    // The first push must allocate. The other pushes reuse the same slot.
     std::vector<Trade> unreserved;
     {
         ScopedAllocCounter counter;
         for (int i = 0; i < 200; ++i) {
-            // The engine side is zero-alloc by design; the CONTROL is the
-            // unreserved vector push_back path:
             unreserved.push_back(Trade{1, 2, 3, 4});
             unreserved.clear();  // capacity stays — clear() keeps capacity
         }
