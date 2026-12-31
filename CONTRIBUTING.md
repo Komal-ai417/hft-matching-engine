@@ -40,7 +40,9 @@ Performance and correctness are critical. All Pull Requests **must** pass the en
   ```bash
   ./build/hft_bench
   ```
-  Ensure benchmark metrics are consistent or improved compared to the `main` branch — CI additionally checks a cached 95%-confidence baseline on every run.
+  CI measures the PR base and proposed merge on one runner. See the
+  [performance comparison](docs/5_Test_Infrastructure.md#reading-the-performance-comparison)
+  for the local checks, warning thresholds and baseline selection.
 - **One-command local verification** (everything CI runs, and more — five
   build flavors, differential-fuzz sweeps, libFuzzer, Valgrind, the strict
   static gate, the benchmark suite, the RDTSC harness, the simulation and

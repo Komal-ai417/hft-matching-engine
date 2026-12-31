@@ -8,7 +8,11 @@
 // ============================================================================
 #include <benchmark/benchmark.h>
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <vector>
 
 #include "../src/OrderBook.h"
 #include "StdOrderBook.h"
@@ -286,48 +290,83 @@ BENCHMARK_TEMPLATE(BM_MixedWorkload, StdOrderBook);
 // ============================================================
 // 10. The "Churn" Test — fragmentation stress.
 //     Setup: 100k orders across random prices; cancel a random 50k.
-//     Measured: the next 10k adds on the maximally-fragmented free list.
-//     Why: verifies the pool's LIFO free-list traversal under realistic
-//     fragmentation and whether the deallocate-side prefetch warms L1.
+//     Each timed batch inserts 10k passive sells into the fragmented pool.
+//     Reclaim that batch off the clock before reusing any order ID.
 // ============================================================
+namespace {
+
+[[noreturn]] void bench_contract_violated(const char* scenario, const char* what) {
+    std::fprintf(stderr, "[hft_bench] CONTRACT VIOLATION in %s: %s\n", scenario, what);
+    std::exit(4);
+}
+#define BVERIFY(cond, what)                                        \
+    do {                                                           \
+        if (!(cond)) bench_contract_violated(scenario_name, what); \
+    } while (0)
+
+template<class BookType>
+struct ChurnWorkload {
+    static constexpr OrderId kBatch = 10'000;
+    static constexpr OrderId kFirst = 150'001;
+    BookType book{200'010, 150'010, 0, 20'000};
+    uint64_t seed = 0x1234'5678'9ABC'DEF0ULL;
+
+    uint32_t next(uint32_t limit) {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        return static_cast<uint32_t>(seed * 0x2545F4914F6CDD1DULL >> 32) % limit;
+    }
+
+    ChurnWorkload() {
+        const char* scenario_name = "BM_Churn";
+        std::vector<OrderId> ids;
+        ids.reserve(100'000);
+        for (OrderId id = 1; id <= 100'000; ++id) {
+            const Side side = next(2) ? Side::Buy : Side::Sell;
+            const auto result = book.add_order(id, OrderType::Limit, 1000 + next(10'000), 10, side, noop);
+            BVERIFY(result == RejectReason::Accepted, "seed add rejected");
+            ids.push_back(id);
+        }
+        for (size_t i = ids.size() - 1; i > 0; --i) {
+            std::swap(ids[i], ids[next(static_cast<uint32_t>(i + 1))]);
+        }
+        // Some seed orders already traded. Only resting orders can be cancelled.
+        for (size_t i = 0; i < ids.size() / 2; ++i) {
+            const auto expected = book.order_exists(ids[i]) ? RejectReason::Accepted : RejectReason::CancelFailed;
+            BVERIFY(book.cancel_order(ids[i]) == expected, "cancel outcome diverged from resting state");
+        }
+    }
+
+    static void noop(const Trade&) noexcept {}
+
+    void insert_batch() {
+        // All seed bids are below 11,000. Every measured sell must rest.
+        for (OrderId id = kFirst; id < kFirst + kBatch; ++id) {
+            const auto result = book.add_order(id, OrderType::Limit, 11'000 + next(9000), 10, Side::Sell, noop);
+            if (result != RejectReason::Accepted) bench_contract_violated("BM_Churn", "measured add rejected");
+        }
+    }
+
+    void clear_batch() {
+        for (OrderId id = kFirst; id < kFirst + kBatch; ++id) {
+            if (book.cancel_order(id) != RejectReason::Accepted) bench_contract_violated("BM_Churn", "missing sell");
+        }
+    }
+};
+
+}  // namespace
+
 template<class BookType>
 static void BM_Churn(benchmark::State& state) {
-    struct FastRng {
-        uint64_t s = 0x1234'5678'9ABC'DEF0ULL;
-        uint32_t next() {
-            s ^= s >> 12;
-            s ^= s << 25;
-            s ^= s >> 27;
-            return static_cast<uint32_t>(s * 0x2545F4914F6CDD1DULL >> 32);
-        }
-        uint32_t next(uint32_t max) { return max ? next() % max : 0; }
-    };
-    BookType ob(200'010, 150'010, 0, 20000);
-    FastRng rng;
-    std::vector<OrderId> ids;
-    ids.reserve(100'000);
-    for (uint32_t i = 1; i <= 100'000; ++i) {
-        (void)ob.add_order(i, OrderType::Limit, 1000 + rng.next(10'000), 10, rng.next(2) ? Side::Buy : Side::Sell,
-                           [](const Trade&) noexcept {});
-        ids.push_back(i);
+    ChurnWorkload<BookType> workload;
+    while (state.KeepRunningBatch(workload.kBatch)) {
+        workload.insert_batch();
+        state.PauseTiming();
+        workload.clear_batch();
+        state.ResumeTiming();
     }
-    for (size_t i = ids.size() - 1; i > 0; --i) {
-        size_t j = rng.next(static_cast<uint32_t>(i + 1));
-        std::swap(ids[i], ids[j]);
-    }
-    for (size_t i = 0; i < ids.size() / 2; ++i) {
-        (void)ob.cancel_order(ids[i]);
-    }
-    uint64_t adds = 0;
-    uint32_t i = 0;
-    for (auto _ : state) {
-        OrderId id = 150'001 + (i % 40'000);
-        (void)ob.add_order(id, OrderType::Limit, 1000 + rng.next(10'000), 10, Side::Sell,
-                           [](const Trade&) noexcept { benchmark::DoNotOptimize(0); });
-        ++i;
-        ++adds;
-    }
-    state.counters["adds"] = benchmark::Counter(adds, benchmark::Counter::kIsRate);
+    state.counters["adds"] = benchmark::Counter(state.iterations(), benchmark::Counter::kIsRate);
 }
 BENCHMARK_TEMPLATE(BM_Churn, OrderBook);
 BENCHMARK_TEMPLATE(BM_Churn, StdOrderBook);
@@ -495,20 +534,20 @@ BENCHMARK_TEMPLATE(BM_WorkloadMix, StdOrderBook)->Args({90, 5})->Args({50, 25})-
 //     hard-fails on any divergence from the designed workload. It runs
 //     at process start (before any timing) via a static initializer.
 // ============================================================
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-
 namespace {
 
-[[noreturn]] void bench_contract_violated(const char* scenario, const char* what) {
-    std::fprintf(stderr, "[hft_bench] CONTRACT VIOLATION in %s: %s\n", scenario, what);
-    std::exit(4);
+template<class BookType>
+void verify_churn_batches() {
+    const char* scenario_name = "BM_Churn";
+    ChurnWorkload<BookType> workload;
+    const auto seeded = workload.book.active_order_count();
+    for (int batch = 0; batch < 5; ++batch) {
+        workload.insert_batch();
+        BVERIFY(workload.book.active_order_count() == seeded + workload.kBatch, "churn: missing inserts");
+        workload.clear_batch();
+        BVERIFY(workload.book.active_order_count() == seeded, "churn: batch left residue");
+    }
 }
-#define BVERIFY(cond, what)                                        \
-    do {                                                           \
-        if (!(cond)) bench_contract_violated(scenario_name, what); \
-    } while (0)
 
 void verify_bench_scenarios() {
     const char* scenario_name = "startup-verification";
@@ -696,39 +735,9 @@ void verify_bench_scenarios() {
         BVERIFY(branch_add == 50'000 && branch_match == 20'000, "mixed: proportions wrong");
     }
 
-    // 10. Churn: verify the storm + cancels + fragmented adds as in rdtsc.
-    {
-        scenario_name = "BM_Churn";
-        struct FastRng {
-            uint64_t s = 0x1234'5678'9ABC'DEF0ULL;
-            uint32_t next() {
-                s ^= s >> 12;
-                s ^= s << 25;
-                s ^= s >> 27;
-                return static_cast<uint32_t>(s * 0x2545F4914F6CDD1DULL >> 32);
-            }
-            uint32_t next(uint32_t max) { return max ? next() % max : 0; }
-        };
-        FastRng rng;
-        hft::OrderBook ob(200'010, 150'010, 0, 20'000);
-        std::vector<hft::OrderId> ids;
-        ids.reserve(100'000);
-        for (uint32_t i = 1; i <= 100'000; ++i) {
-            (void)ob.add_order(i, hft::OrderType::Limit, 1000 + rng.next(10'000), 10,
-                               rng.next(2) ? hft::Side::Buy : hft::Side::Sell, [](const hft::Trade&) noexcept {});
-            ids.push_back(i);
-        }
-        for (size_t i = ids.size() - 1; i > 0; --i) {
-            size_t j = rng.next(static_cast<uint32_t>(i + 1));
-            std::swap(ids[i], ids[j]);
-        }
-        size_t expected = 0, landed = 0;
-        for (size_t i = 0; i < ids.size() / 2; ++i) {
-            if (ob.order_exists(ids[i])) ++expected;
-            if (ob.cancel_order(ids[i]) == hft::RejectReason::Accepted) ++landed;
-        }
-        BVERIFY(landed == expected, "churn: cancel outcomes diverged from resting state");
-    }
+    // 10. Run the timed workload past the former 40k ID wrap on both books.
+    verify_churn_batches<OrderBook>();
+    verify_churn_batches<StdOrderBook>();
 
     // 11. Allocation path: add+cancel at the same price, ID rollover at 1M.
     {
