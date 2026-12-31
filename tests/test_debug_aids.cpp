@@ -194,6 +194,156 @@ TEST(DebugAids, JournalCancelEntriesRecordTrueSide) {
     EXPECT_EQ(saw_poison, 0) << "journal recorded the 0xDD poison byte as a side (UAF read)";
 }
 
+// Regression (the "missing best-price journal entries" defect): every
+// DOCUMENTED best-price transition must produce exactly one journal event —
+// by fill AND by cancel, adjacent and sparse hops, and the transition to an
+// empty side. The engine used to journal only the sparse/scan paths: an
+// adjacent hop by fill (100 -> 101) and EVERY cancel-driven transition
+// (both hops) silently produced nothing.
+namespace {
+size_t count_journal_events(const OrderBook& ob, JournalEvent ev) {
+    size_t n = 0;
+    const Journal& j = ob.journal();
+    for (size_t i = 0; i < j.size(); ++i)
+        if (j.at(i).event == static_cast<uint8_t>(ev)) ++n;
+    return n;
+}
+}  // namespace
+
+TEST(DebugAids, JournalRecordsBestPriceTransitionsByFill) {
+    auto cb = [](const Trade&) noexcept {};
+    // Adjacent hop by fill: ask 100 -> 101 (ONE event).
+    {
+        OrderBook ob(100, 100, 0, 200);
+        (void)ob.add_order(1, OrderType::Limit, 100, 5, Side::Sell, cb);
+        (void)ob.add_order(2, OrderType::Limit, 101, 5, Side::Sell, cb);
+        ob.journal().clear();
+        (void)ob.add_order(3, OrderType::Limit, 101, 5, Side::Buy, cb);
+        EXPECT_EQ(ob.best_ask(), 101u);  // the price itself was always right
+        EXPECT_EQ(count_journal_events(ob, JournalEvent::BestAskChanged), 1u)
+            << "adjacent ask hop by fill produced no/extra journal event";
+    }
+    // Sparse hop by fill: ask 100 -> 103 (ONE event — already worked).
+    {
+        OrderBook ob(100, 100, 0, 200);
+        (void)ob.add_order(1, OrderType::Limit, 100, 5, Side::Sell, cb);
+        (void)ob.add_order(2, OrderType::Limit, 103, 5, Side::Sell, cb);
+        ob.journal().clear();
+        (void)ob.add_order(3, OrderType::Limit, 103, 5, Side::Buy, cb);
+        EXPECT_EQ(ob.best_ask(), 103u);
+        EXPECT_EQ(count_journal_events(ob, JournalEvent::BestAskChanged), 1u);
+    }
+    // Adjacent hop by fill, bids: 100 -> 99 (ONE event).
+    {
+        OrderBook ob(100, 100, 0, 200);
+        (void)ob.add_order(1, OrderType::Limit, 100, 5, Side::Buy, cb);
+        (void)ob.add_order(2, OrderType::Limit, 99, 5, Side::Buy, cb);
+        ob.journal().clear();
+        (void)ob.add_order(3, OrderType::Limit, 99, 5, Side::Sell, cb);
+        EXPECT_EQ(ob.best_bid(), 99u);
+        EXPECT_EQ(count_journal_events(ob, JournalEvent::BestBidChanged), 1u)
+            << "adjacent bid hop by fill produced no/extra journal event";
+    }
+    // Transition to an EMPTY side by fill: the sentinel must be recorded.
+    {
+        OrderBook ob(100, 100, 0, 200);
+        (void)ob.add_order(1, OrderType::Limit, 100, 5, Side::Sell, cb);
+        ob.journal().clear();
+        (void)ob.add_order(3, OrderType::Limit, 100, 5, Side::Buy, cb);
+        EXPECT_FALSE(ob.has_asks());
+        EXPECT_EQ(count_journal_events(ob, JournalEvent::BestAskChanged), 1u)
+            << "fill emptying the ask side produced no journal event";
+    }
+}
+
+TEST(DebugAids, JournalRecordsBestPriceTransitionsByCancel) {
+    auto cb = [](const Trade&) noexcept {};
+    // Cancel best ask, adjacent survivor (ONE event).
+    {
+        OrderBook ob(100, 100, 0, 200);
+        (void)ob.add_order(1, OrderType::Limit, 100, 5, Side::Sell, cb);
+        (void)ob.add_order(2, OrderType::Limit, 101, 5, Side::Sell, cb);
+        ob.journal().clear();
+        (void)ob.cancel_order(1);
+        EXPECT_EQ(ob.best_ask(), 101u);
+        EXPECT_EQ(count_journal_events(ob, JournalEvent::BestAskChanged), 1u)
+            << "cancel-driven adjacent ask transition produced no journal event";
+    }
+    // Cancel best ask, sparse survivor (ONE event).
+    {
+        OrderBook ob(100, 100, 0, 200);
+        (void)ob.add_order(1, OrderType::Limit, 100, 5, Side::Sell, cb);
+        (void)ob.add_order(2, OrderType::Limit, 103, 5, Side::Sell, cb);
+        ob.journal().clear();
+        (void)ob.cancel_order(1);
+        EXPECT_EQ(ob.best_ask(), 103u);
+        EXPECT_EQ(count_journal_events(ob, JournalEvent::BestAskChanged), 1u)
+            << "cancel-driven sparse ask transition produced no journal event";
+    }
+    // Cancel best ask, side empties: the sentinel transition is recorded.
+    {
+        OrderBook ob(100, 100, 0, 200);
+        (void)ob.add_order(1, OrderType::Limit, 100, 5, Side::Sell, cb);
+        ob.journal().clear();
+        (void)ob.cancel_order(1);
+        EXPECT_FALSE(ob.has_asks());
+        EXPECT_EQ(count_journal_events(ob, JournalEvent::BestAskChanged), 1u)
+            << "cancel emptying the ask side produced no journal event";
+    }
+    // Mirror: cancel best bid, adjacent survivor (ONE event).
+    {
+        OrderBook ob(100, 100, 0, 200);
+        (void)ob.add_order(1, OrderType::Limit, 100, 5, Side::Buy, cb);
+        (void)ob.add_order(2, OrderType::Limit, 99, 5, Side::Buy, cb);
+        ob.journal().clear();
+        (void)ob.cancel_order(1);
+        EXPECT_EQ(ob.best_bid(), 99u);
+        EXPECT_EQ(count_journal_events(ob, JournalEvent::BestBidChanged), 1u)
+            << "cancel-driven adjacent bid transition produced no journal event";
+    }
+    // Mirror: cancel best bid, side empties.
+    {
+        OrderBook ob(100, 100, 0, 200);
+        (void)ob.add_order(1, OrderType::Limit, 100, 5, Side::Buy, cb);
+        ob.journal().clear();
+        (void)ob.cancel_order(1);
+        EXPECT_FALSE(ob.has_bids());
+        EXPECT_EQ(count_journal_events(ob, JournalEvent::BestBidChanged), 1u)
+            << "cancel emptying the bid side produced no journal event";
+    }
+    // Real zero bid: a resting bid AT price 0 that gets cancelled.
+    {
+        OrderBook ob(100, 100, 0, 200);
+        (void)ob.add_order(1, OrderType::Limit, 0, 5, Side::Buy, cb);
+        EXPECT_TRUE(ob.has_bids());
+        EXPECT_EQ(ob.best_bid(), 0u);  // real zero, not the sentinel
+        ob.journal().clear();
+        (void)ob.cancel_order(1);
+        EXPECT_FALSE(ob.has_bids());
+        EXPECT_EQ(count_journal_events(ob, JournalEvent::BestBidChanged), 1u)
+            << "cancel of a real zero bid produced no journal event";
+    }
+}
+
+TEST(DebugAids, JournalBestPriceNoSpuriousEvents) {
+    auto cb = [](const Trade&) noexcept {};
+    // Non-best cancels and partial fills that retain the best level must
+    // NOT produce best-price events.
+    OrderBook ob(100, 100, 0, 200);
+    (void)ob.add_order(1, OrderType::Limit, 100, 5, Side::Sell, cb);  // best ask
+    (void)ob.add_order(2, OrderType::Limit, 105, 5, Side::Sell, cb);  // non-best
+    ob.journal().clear();
+    (void)ob.cancel_order(2);  // non-best cancel: no transition
+    EXPECT_EQ(count_journal_events(ob, JournalEvent::BestAskChanged), 0u);
+    (void)ob.add_order(3, OrderType::Limit, 100, 3, Side::Buy, cb);  // partial, level survives
+    EXPECT_EQ(ob.best_ask(), 100u);
+    EXPECT_EQ(count_journal_events(ob, JournalEvent::BestAskChanged), 0u)
+        << "partial fill retaining the best level emitted a spurious event";
+    // Resting insert that does NOT improve the best: no event.
+    (void)ob.add_order(4, OrderType::Limit, 110, 5, Side::Sell, cb);
+    EXPECT_EQ(count_journal_events(ob, JournalEvent::BestAskChanged), 0u);
+}
+
 // ── validate_book() internal-consistency net ─────────────────────
 
 TEST(DebugAids, ValidateBookCleanAcrossScenarioMatrix) {

@@ -197,6 +197,32 @@ jobs:
         working-directory: build
         run: timeout 180 ./hft_sim 200000
 
+      # Docs drift check: every relative Markdown link in README/docs must
+      # resolve to a real file (catches dangling references like the
+      # data/README -> docs/6 link before it ships). Fenced code blocks
+      # are stripped first so C++ lambdas are not mistaken for links.
+      # One cell only — the first of the matrix — to avoid redundant runs.
+      - name: Docs — relative link targets exist
+        if: matrix.compiler == 'gcc' && matrix.build_type == 'Release'
+        run: |
+          set -eu
+          rm -f dangling.txt
+          for f in README.md docs/*.md data/README.md; do
+            dir="$(dirname "$f")"
+            # Strip fenced code blocks, then extract ]( target ) links.
+            for link in $(awk '/^```/{inblock=!inblock; next} !inblock' "$f" \
+                            | grep -oE '\]\([^)#]+' | sed 's/^](//'); do
+              case "$link" in
+                http* | mailto:*) continue ;;
+              esac
+              [ -e "$dir/$link" ] || { echo "DANGLING: $f -> $link"; echo "$f -> $link" >> dangling.txt; }
+            done
+          done
+          if [ -s dangling.txt ]; then
+            echo "::error::Dangling doc links found"; exit 1
+          fi
+          echo "All relative doc links resolve."
+
   # ══════════════════════════════════════════════════════════════════════
   # MSVC portability probe (windows-latest).
   # The core is _WIN32-guarded (MemoryPool.h, OrderBook.cpp, Macros.h) and
@@ -222,13 +248,13 @@ jobs:
         # self-documenting.) The probe only needs engine + tests.
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DHFT_BUILD_BENCHMARK=OFF
 
-      - name: Build + test hft_tests (Release)
+      - name: Build and run all CTest targets (Release)
         run: |
-          cmake --build build --config Release --target hft_tests -j
+          cmake --build build --config Release --target hft_tests hft_replay hft_bench_verify -j
           ctest --test-dir build -C Release -V --output-on-failure --timeout 300
 
-      - name: Build hft_tests (Debug, MSVC ASan per CMakeLists)
-        run: cmake --build build --config Debug --target hft_tests -j
+      - name: Build all CTest targets (Debug, MSVC ASan per CMakeLists)
+        run: cmake --build build --config Debug --target hft_tests hft_replay hft_bench_verify -j
 
       - name: Deploy ASan + Debug-CRT DLLs next to the Debug test exe
         # The Debug leg above builds with /fsanitize=address (CMakeLists
@@ -498,6 +524,30 @@ jobs:
       - name: Test (ctest, streamed live)
         working-directory: build-audit
         run: ctest -V --output-on-failure --timeout 600
+
+      # Tool smoke: the offline validation tools must run in CI (no data
+      # needed — fixtures / capacity / short soak / bench-verify inputs
+      # are all synthetic or built-in). CTest already covers hft_replay
+      # fixtures and hft_bench_verify; these add the interactive tools.
+      - name: Smoke — capacity calculator (estimate + self-verify)
+        working-directory: build-audit
+        run: |
+          ./hft_capacity --demo | tee capacity.log
+          grep -q "capacity estimate" capacity.log
+          ./hft_capacity --verify 100000 100000 0 20000
+
+      - name: Smoke — soak (2M commands, invariants on)
+        working-directory: build-audit
+        run: timeout 300 ./hft_soak 2000000 400000 | tee soak.log
+
+      - name: Smoke — replay debugger script (usage path, no data)
+        run: |
+          # Without arguments the debugger must fail cleanly with usage
+          # (exit 2) and never hang.
+          set +e
+          timeout 30 bash scripts/replay_debug.sh; rc=$?
+          set -e
+          [ "$rc" -eq 2 ] || { echo "expected usage exit 2, got $rc"; exit 1; }
 
       - name: Smoke — engine under audit instrumentation
         working-directory: build-audit
