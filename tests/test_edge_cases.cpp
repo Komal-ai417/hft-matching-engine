@@ -453,12 +453,12 @@ TEST(OrderBookEdgeCases, EmptiedLevelClearsBitsetBit) {
     EXPECT_EQ(ob.price_level_count(Side::Sell), 3u);
     got.clear();
     ASSERT_EQ(ob.add_order(10, OrderType::Limit, 100, 5, Side::Buy, got.cb()), RejectReason::Accepted);
-    // Level 100 is now EMPTY: the bitset bit must be clear.
-    EXPECT_EQ(ob.price_level_count(Side::Sell), 2u) << "emptied level still counted (bitset bit not cleared)";
-    EXPECT_EQ(ob.best_ask(), 200u);
+    // Stop before another operation can follow an invalid best-price bit.
+    ASSERT_EQ(ob.price_level_count(Side::Sell), 2u) << "emptied level still counted (bitset bit not cleared)";
+    ASSERT_EQ(ob.best_ask(), 200u);
     // Cancel-driven emptying: level 200 empties by CANCEL.
     ASSERT_EQ(ob.cancel_order(2), RejectReason::Accepted);
-    EXPECT_EQ(ob.price_level_count(Side::Sell), 1u) << "cancel-emptied level still counted (bitset bit not cleared)";
+    ASSERT_EQ(ob.price_level_count(Side::Sell), 1u) << "cancel-emptied level still counted (bitset bit not cleared)";
     // And the summary scan must skip the stale bits: rest far below 300
     // and re-scan; a set-but-empty bit at 100/200 would surface as a
     // wrong best ask after 300 disappears.

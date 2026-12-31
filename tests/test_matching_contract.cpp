@@ -29,7 +29,7 @@
 //     a successful cancel removes exactly the order's remaining quantity;
 //     every fill positive and within both limits; settled book has
 //     best bid < best ask.
-//   * Short-sequence enumeration over tiny books (time-budgeted).
+//   * Exhaustive three-command sequences on tiny books.
 //   * Invariances: valid ID renaming, uniform tick translation, side
 //     swap with price reflection.
 //   * Two deliberate wrong expectations FAIL the checker (self-proof).
@@ -37,7 +37,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <map>
@@ -52,14 +51,6 @@
 using namespace hft;
 
 namespace {
-
-/// Geometry bounds for compare_state's exhaustive checks. Every fixture in
-/// this file constructs books within [0, 40000] prices and ids <= 64, so
-/// the comparisons cover the FULL legal id and price space of every book
-/// under test (no hard-coded 16 — the bounds track the widest fixture).
-constexpr OrderId kFixtureMaxOrderId = 64;
-constexpr Price kCompareMinPrice = 0;
-constexpr Price kCompareMaxPrice = 40000;
 
 struct Trades {
     std::vector<Trade> v;
@@ -86,13 +77,7 @@ struct Cmd {
     bool expect_accept;  // for the oracle-expectation self-tests
 };
 
-/// Compare both books' observable state; on mismatch returns a human
-/// description, else the empty string. Every LEGAL id is checked (the id
-/// space comes from the books' own construction parameters, not a
-/// hard-coded 16), and per-price level counts AND quantities are compared
-/// at every price the books could share — the old helper accepted a
-/// reference with a different resting id, quantity or price because it
-/// only compared aggregate level counts.
+/// Check all IDs and prices in the shared fixture geometry.
 std::string compare_state(const OrderBook& e, const StdOrderBook& r, size_t op) {
     if (e.active_order_count() != r.active_order_count())
         return "op " + std::to_string(op) + ": active count " + std::to_string(e.active_order_count()) + " vs " +
@@ -105,27 +90,14 @@ std::string compare_state(const OrderBook& e, const StdOrderBook& r, size_t op) 
     if (e.best_ask() != r.best_ask())
         return "op " + std::to_string(op) + ": best_ask " + std::to_string(e.best_ask()) + " vs " +
                std::to_string(r.best_ask());
-    // Live-id sets must agree exactly. Iterate the LEGAL id space derived
-    // from the books' own geometry (both books share one construction, so
-    // one max id covers both; 64 is the largest id used by any fixture
-    // here — the loop bound is the fixture's id space, never a constant).
-    for (size_t id = 1; id <= kFixtureMaxOrderId; ++id) {
+    for (size_t id = 1; id <= r.max_order_id(); ++id) {
         bool ee = e.order_exists(static_cast<OrderId>(id));
         bool rr = r.order_exists(static_cast<OrderId>(id));
         if (ee != rr) return "op " + std::to_string(op) + ": order_exists(" + std::to_string(id) + ") differs";
     }
-    // Per-price level counts, order counts and total quantities on every
-    // populated level of either book. The old aggregate price_level_count
-    // comparison passed when one side rested [1@100 + 3@103] and the other
-    // [1@100 + 4@104] — two levels both sides — hiding the divergence.
-    std::vector<Price> populated;
-    for (Price p = kCompareMinPrice; p <= kCompareMaxPrice; ++p) {
-        if (e.level_total_quantity(Side::Buy, p) || e.level_total_quantity(Side::Sell, p) ||
-            r.level_total_quantity(Side::Buy, p) || r.level_total_quantity(Side::Sell, p)) {
-            populated.push_back(p);
-        }
-    }
-    for (const Price p : populated) {
+    // Scan every legal price, including empty levels. Comparing aggregate
+    // counts alone can miss a difference at a non-best price.
+    for (Price p = r.min_price(); p <= r.max_price(); ++p) {
         for (const Side s : {Side::Buy, Side::Sell}) {
             const uint64_t eq = e.level_total_quantity(s, p), rq = r.level_total_quantity(s, p);
             if (eq != rq)
@@ -687,23 +659,8 @@ TEST(Conservation, LimitMarketAndCancelDeltas) {
 #endif
 }
 
-// Short-sequence enumeration over tiny books within a time budget: every
-// sequence of 3 commands from a small alphabet, replayed against the oracle
-// with full parity + conservation at every step.
+// All 10^3 sequences must run on every build, regardless of host speed.
 TEST(Enumeration, ShortSequencesOverTinyBooks) {
-    // Time budget scales with the build flavor: Debug (-O0, sanitizers,
-    // full instrumentation) is far slower per op than Release, and a
-    // fixed budget starves on slow machines (observed: 467/500 sequences
-    // in 20 s on a 2-vCPU Debug build — a timing failure, not a parity
-    // failure). The EXPECT_GT below still requires meaningful coverage.
-#if defined(NDEBUG) && !defined(HFT_AUDIT_MODE)
-    const auto budget = std::chrono::seconds(10);  // Release: fast, keep it snappy
-#elif defined(HFT_AUDIT_MODE)
-    const auto budget = std::chrono::seconds(45);  // instrumented but optimized
-#else
-    const auto budget = std::chrono::seconds(90);  // Debug: -O0 + sanitizers
-#endif
-    const auto deadline = std::chrono::steady_clock::now() + budget;
     // Command alphabet (ids/qty/prices chosen to cross, rest, reject):
     struct SeedCmd {
         Cmd::Kind kind;
@@ -721,9 +678,9 @@ TEST(Enumeration, ShortSequencesOverTinyBooks) {
     };
     size_t sequences = 0;
     const size_t A = alphabet.size();
-    for (size_t a = 0; a < A && std::chrono::steady_clock::now() < deadline; ++a) {
-        for (size_t b = 0; b < A && std::chrono::steady_clock::now() < deadline; ++b) {
-            for (size_t c = 0; c < A && std::chrono::steady_clock::now() < deadline; ++c) {
+    for (size_t a = 0; a < A; ++a) {
+        for (size_t b = 0; b < A; ++b) {
+            for (size_t c = 0; c < A; ++c) {
                 OrderBook e(20, 20, 0, 2000);
                 StdOrderBook r(20, 20, 0, 2000);
                 const SeedCmd pick[3] = {alphabet[a], alphabet[b], alphabet[c]};
@@ -737,7 +694,7 @@ TEST(Enumeration, ShortSequencesOverTinyBooks) {
             }
         }
     }
-    EXPECT_GT(sequences, 500u) << "enumeration starved (time budget too small?)";
+    EXPECT_EQ(sequences, 1000u);
 }
 
 // ── Invariances (§4) ─────────────────────────────────────────────────────

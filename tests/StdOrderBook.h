@@ -217,6 +217,11 @@ class StdOrderBook {
         return RejectReason::Accepted;
     }
 
+    // Test drivers construct both books with these same bounds.
+    [[nodiscard]] size_t max_order_id() const noexcept { return max_order_id_; }
+    [[nodiscard]] Price min_price() const noexcept { return min_price_; }
+    [[nodiscard]] Price max_price() const noexcept { return max_price_; }
+
     // ── Introspection parity with the engine ──
     [[nodiscard]] size_t active_order_count() const noexcept { return live_count_; }
     [[nodiscard]] bool order_exists(OrderId id) const { return order_map_.find(id) != order_map_.end(); }

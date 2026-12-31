@@ -94,15 +94,17 @@ for mutation in reversed-fifo taker-price stale-id missing-bitmap lost-remainder
             detected=$((detected+1))
             continue 2
         fi
+        # Retry with the broader filter only when the focused test passed.
+        # Preserve timeouts, signals and infrastructure failures as invalid.
+        if [[ $rc != 0 ]] || ! grep -Eq '^\[  PASSED  \] [1-9]' run.log; then
+            tail -15 run.log >&2
+            echo "INCONCLUSIVE $mutation (exit $rc)"
+            invalid=$((invalid+1))
+            continue 2
+        fi
     done
-    if [[ $rc == 0 ]]; then
-        echo "SURVIVED $mutation"
-        survived=$((survived+1))
-    else
-        tail -15 run.log
-        echo "INCONCLUSIVE $mutation (exit $rc)"
-        invalid=$((invalid+1))
-    fi
+    echo "SURVIVED $mutation"
+    survived=$((survived+1))
 done
 echo "detected: $detected   survived: $survived   invalid: $invalid"
 [[ $detected == 6 && $survived == 0 && $invalid == 0 ]]
